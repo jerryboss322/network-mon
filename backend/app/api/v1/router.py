@@ -15,6 +15,14 @@ Combines all Phase 2 platform domains under a single versioned ``APIRouter``:
 - **IPAM & Credentials** (``app.api.v1.ipam``): IPv4/IPv6 subnets, CIDR/VLSM
   calculator, IP allocations, IEEE 802.1Q VLANs, Fernet credential vault, and
   MAC/OUI + port network utilities.
+- **Telemetry, Probes & Diagnostics** (``app.api.v1.telemetry``): SNMP, ICMP,
+  host OS metrics, synthetic probes, RFC 3164/5424 syslog, NetFlow/IPFIX
+  analytics & anomalies, BGP peering, MIB browser, NOC diagnostics, and
+  collector control plane.
+- **Edge Agents & Ingestion** (``app.api.v1.agents``): distributed edge
+  collector agent registration, heartbeats, and high-throughput batch ingestion.
+- **Real-Time Streaming & Snapshots** (``app.api.v1.ws``): multi-tenant
+  WebSocket event streaming and serverless HTTP polling snapshot fallback.
 """
 
 from __future__ import annotations
@@ -25,7 +33,7 @@ from typing import Any
 
 from fastapi import APIRouter
 
-from app.api.v1 import auth, devices, health, ipam, sites, users
+from app.api.v1 import agents, auth, devices, health, ipam, sites, telemetry, users, ws
 
 logger = logging.getLogger("netpulse.api.v1.router")
 
@@ -80,6 +88,29 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
             "credential vault (strictly redacted on reads), and MAC OUI / port utilities."
         ),
     },
+    {
+        "name": "Telemetry, Probes & Diagnostics",
+        "description": (
+            "Time-series SNMP, ICMP, and Host OS telemetry; synthetic HTTP/TCP/DNS/TLS "
+            "monitoring probes; RFC 3164/5424 syslog ingestion and parsing; NetFlow/IPFIX "
+            "top-talkers and anomaly detection; BGP peering summaries; SNMP MIB browser; "
+            "NOC diagnostics (ping/traceroute/TLS/DNS); and collector control plane."
+        ),
+    },
+    {
+        "name": "Edge Agents & Ingestion",
+        "description": (
+            "Distributed edge collector agent lifecycle, one-time token provisioning, "
+            "heartbeat telemetry, and high-throughput batch metric/log ingestion."
+        ),
+    },
+    {
+        "name": "Real-Time Streaming & Snapshots",
+        "description": (
+            "Per-organization, per-topic WebSocket streaming with EventBus fan-out and "
+            "a serverless-friendly HTTP polling snapshot endpoint."
+        ),
+    },
 ]
 
 
@@ -105,6 +136,9 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("sites", "Sites & Racks", sites.router),
     ("devices", "Devices & Groups", devices.router),
     ("ipam", "IPAM & Credentials", ipam.router),
+    ("telemetry", "Telemetry, Probes & Diagnostics", telemetry.router),
+    ("agents", "Edge Agents & Ingestion", agents.router),
+    ("ws", "Real-Time Streaming & Snapshots", ws.router),
 )
 
 
