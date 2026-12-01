@@ -1,22 +1,23 @@
-# Exclude local-only / non-Vercel directories from serverless deployment
-agent/
-tests/
-docs/
-scripts/
+# Local-only and non-runtime paths excluded from the Vercel build
 .git/
 .github/
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 __pycache__/
+*.py[cod]
 *.db
 *.sqlite3
 *.log
+.env
+.env.*
+tests/
+docs/
+scripts/
+tools/
 frontend/node_modules/
-frontend/src/
-dashboard.py
-main.py
-icmp_monitor.py
-snmp_monitor.py
-database.py
-config.py
+frontend/dist/
+frontend/coverage/
+backend/tests/
+api/__pycache__/
