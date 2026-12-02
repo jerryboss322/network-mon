@@ -43,6 +43,7 @@ from app.api.v1 import (
     auth,
     automation,
     devices,
+    governance,
     health,
     ipam,
     reports,
@@ -162,6 +163,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "Governance & Access Review",
+        "description": (
+            "Policy simulation with explicit grants and denials, access-review "
+            "findings, and audit-event risk analytics."
+        ),
+    },
+    {
         "name": "Change Management",
         "description": (
             "Risk-scoped change requests with approval gates, scheduling, "
@@ -221,6 +229,7 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("topology", "Topology & Discovery", topology.router),
     ("automation", "Automation & Governance", automation.router),
     ("timeseries", "Time Series & Operations", timeseries.router),
+    ("governance", "Governance & Access Review", governance.router),
     ("changes", "Change Management", changes.router),
     ("reports", "Reporting & Exports", reports.router),
     ("search", "Search", search.router),
