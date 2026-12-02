@@ -28,6 +28,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/alerting", label: "Alerting", icon: AlertTriangle, section: "Monitor" },
   { to: "/alerting/silences", label: "Silences", icon: BellOff, section: "Monitor" },
   { to: "/automation", label: "Automation", icon: Boxes, section: "Manage" },
+  { to: "/changes", label: "Changes", icon: Cable, section: "Manage" },
   { to: "/reports", label: "Reports", icon: FileBarChart2, section: "Manage" },
   { to: "/reports/builder", label: "Report builder", icon: FileBarChart2, section: "Manage" },
   { to: "/inventory", label: "Inventory", icon: Network, section: "Manage" },
