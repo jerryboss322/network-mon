@@ -37,6 +37,7 @@ from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.db.repositories.identity import AuditLogRepository
 from app.db.repositories.operations import (
+    AlertCorrelationRuleRepository,
     AlertEventRepository,
     AlertRuleRepository,
     EscalationExecutionRepository,
@@ -54,6 +55,8 @@ from app.db.repositories.operations import (
 from app.models.enums import AuditAction
 from app.schemas.alerts import (
     AlertAcknowledgeRequest,
+    AlertCorrelationRuleCreate,
+    AlertCorrelationRuleUpdate,
     AlertEvaluationRequest,
     AlertEvaluationResponse,
     AlertResolveRequest,
@@ -193,6 +196,7 @@ class AlertingService:
         self.maintenance = self.windows
         self.escalations = EscalationPolicyRepository(db, org_id=org_id)
         self.escalation_executions = EscalationExecutionRepository(db, org_id=org_id)
+        self.correlation_rules = AlertCorrelationRuleRepository(db, org_id=org_id)
         self.oncall = OnCallScheduleRepository(db, org_id=org_id)
         self.channels = NotificationChannelRepository(db, org_id=org_id)
         self.deliveries = NotificationDeliveryRepository(db, org_id=org_id)
@@ -474,6 +478,10 @@ class AlertingService:
             summary=f"Alert fired: {decision.message}",
             details={"rule_id": rule.id, "fingerprint": decision.fingerprint},
         )
+        try:
+            self._apply_correlation_rules(event, decision, rule, observation)
+        except Exception:
+            logger.debug("Alert correlation failed for %s", event.id, exc_info=True)
         return event
 
     def _persist_suppressed(
@@ -727,6 +735,108 @@ class AlertingService:
             )
         except Exception:
             logger.debug("Incident timeline update skipped for %s", incident_id, exc_info=True)
+
+    # ── Correlation rules ───────────────────────────────────────────────────
+
+    def create_correlation_rule(self, payload: AlertCorrelationRuleCreate) -> Any:
+        existing = self.correlation_rules.list(filters={"name": payload.name}, org_id=self.org_id)
+        if existing:
+            raise ConflictError(
+                f"Correlation rule '{payload.name}' already exists",
+                error_code="CORRELATION_RULE_EXISTS",
+            )
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["match_severities_json"] = [str(s).lower() for s in (data.pop("match_severities", []) or [])]
+        data["match_rule_ids_json"] = data.pop("match_rule_ids", []) or []
+        data["match_labels_json"] = data.pop("match_labels", {}) or {}
+        rule = self.correlation_rules.create(data)
+        self._audit(action=AuditAction.CREATE, resource_type="alert_correlation_rule", resource_id=rule.id, summary=f"Created correlation rule '{rule.name}'")
+        self.db.flush()
+        return rule
+
+    def get_correlation_rule(self, rule_id: str) -> Any:
+        return self.correlation_rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+
+    def list_correlation_rules(self, *, page: int = 1, page_size: int = 50, enabled: bool | None = None, search: str | None = None) -> Any:
+        filters: dict[str, Any] = {}
+        if enabled is not None:
+            filters["enabled"] = enabled
+        if search:
+            filters["name__icontains"] = search
+        return self.correlation_rules.paginate(page=page, page_size=page_size, filters=filters, order_by="priority", org_id=self.org_id)
+
+    def update_correlation_rule(self, rule_id: str, payload: AlertCorrelationRuleUpdate) -> Any:
+        rule = self.correlation_rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "match_severities" in patch:
+            patch["match_severities_json"] = [str(s).lower() for s in (patch.pop("match_severities") or [])]
+        if "match_rule_ids" in patch:
+            patch["match_rule_ids_json"] = patch.pop("match_rule_ids") or []
+        if "match_labels" in patch:
+            patch["match_labels_json"] = patch.pop("match_labels") or {}
+        if "name" in patch and patch["name"] != rule.name:
+            existing = self.correlation_rules.list(filters={"name": patch["name"]}, org_id=self.org_id)
+            if any(item.id != rule.id for item in existing):
+                raise ConflictError(f"Correlation rule '{patch['name']}' already exists", error_code="CORRELATION_RULE_EXISTS")
+        if not patch:
+            return rule
+        self.correlation_rules.update(rule, patch)
+        self._audit(action=AuditAction.UPDATE, resource_type="alert_correlation_rule", resource_id=rule.id, summary=f"Updated correlation rule '{rule.name}'")
+        self.db.flush()
+        return rule
+
+    def delete_correlation_rule(self, rule_id: str) -> None:
+        rule = self.correlation_rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+        self.correlation_rules.delete(rule)
+        self._audit(action=AuditAction.DELETE, resource_type="alert_correlation_rule", resource_id=rule.id, summary=f"Deleted correlation rule '{rule.name}'")
+        self.db.flush()
+
+    def _apply_correlation_rules(self, event: Any, decision: EvaluationDecision, rule: Any, observation: Observation) -> None:
+        if getattr(event, "incident_id", None):
+            return
+        corr_rules = self.correlation_rules.list_enabled(org_id=self.org_id)
+        for corr in corr_rules:
+            if not corr.matches(severity=decision.severity, rule_id=getattr(rule, "id", None), labels=dict(decision.labels or {})):
+                continue
+            title = corr.render_title({"title": getattr(event, "title", "Alert"), "severity": decision.severity, "rule_name": getattr(rule, "name", "")})
+            incident = self.incidents.create({
+                "org_id": self.org_id,
+                "incident_number": f"INC-{utcnow().year}-{uuid4().hex[:6]}",
+                "title": title,
+                "description": getattr(event, "message", None),
+                "severity": getattr(corr, "incident_severity", "major") or "major",
+                "priority": getattr(corr, "incident_priority", "P2") or "P2",
+                "status": "open",
+                "assigned_to_user_id": getattr(corr, "auto_assign_user_id", None),
+                "affected_device_ids_json": [observation.device_id] if observation.device_id else [],
+                "tags_json": list(getattr(rule, "tags_json", []) or []),
+                "started_at": utcnow(),
+            })
+            if hasattr(event, "incident_id"):
+                event.incident_id = incident.id
+                self.events.update(event, {"incident_id": incident.id})
+            self.incidents.add_timeline_entry(
+                incident.id,
+                entry_type="system",
+                message=f"Auto-created by correlation rule '{corr.name}'",
+                actor_user_id=self.actor_user_id,
+                metadata={"alert_id": getattr(event, "id", None), "rule_id": getattr(rule, "id", None)},
+                org_id=self.org_id,
+                flush=False,
+            )
+            self._audit(action=AuditAction.CREATE, resource_type="incident", resource_id=incident.id, summary=f"Auto-created incident '{incident.title}' from alert correlation")
+            if getattr(corr, "escalation_policy_id", None):
+                try:
+                    self.execute_escalation_policy(
+                        corr.escalation_policy_id,
+                        EscalationExecuteRequest(alert_event_id=event.id, incident_id=incident.id, severity=decision.severity, labels=dict(decision.labels or {}), message=getattr(event, "message", None)),
+                    )
+                except Exception:
+                    logger.debug("Escalation trigger from correlation failed", exc_info=True)
+            self.db.flush()
+            if bool(getattr(corr, "stop_processing", False)):
+                break
 
     # ── Incidents & timelines ───────────────────────────────────────────────
 

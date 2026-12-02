@@ -1329,6 +1329,100 @@ class EscalationExecution(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScope
         }
 
 
+class AlertCorrelationRule(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Auto-correlates firing alerts into incidents and triggers escalation."""
+
+    __tablename__ = "alert_correlation_rules"
+    __table_args__ = (
+        UniqueConstraint("org_id", "name", name="uq_alert_correlation_rule_org_name"),
+        Index("ix_alert_correlation_rules_org_enabled", "org_id", "enabled", "priority"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100, index=True)
+    match_severities_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_rule_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_labels_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    incident_title_template: Mapped[str] = mapped_column(String(255), nullable=False, default="Incident: {{title}}")
+    incident_severity: Mapped[str] = mapped_column(String(32), nullable=False, default="major")
+    incident_priority: Mapped[str] = mapped_column(String(8), nullable=False, default="P2")
+    escalation_policy_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("escalation_policies.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    auto_assign_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    stop_processing: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    @validates("match_severities_json")
+    def _validate_match_severities(self, _key: str, value: Any) -> list[str]:
+        return [str(v).strip().lower() for v in _coerce_json_list(value)]
+
+    @validates("match_rule_ids_json")
+    def _validate_match_rule_ids(self, _key: str, value: Any) -> list[str]:
+        return [str(v) for v in _coerce_json_list(value)]
+
+    @validates("match_labels_json")
+    def _validate_match_labels(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    def matches(
+        self,
+        *,
+        severity: str | None = None,
+        rule_id: str | None = None,
+        labels: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if not self.enabled:
+            return False
+        sev = (severity or "").strip().lower()
+        allowed_sev = {str(s).lower() for s in (self.match_severities_json or [])}
+        if allowed_sev and sev not in allowed_sev:
+            return False
+        allowed_rules = {str(r) for r in (self.match_rule_ids_json or [])}
+        if allowed_rules and str(rule_id or "") not in allowed_rules:
+            return False
+        required = self.match_labels_json or {}
+        lbl = dict(labels or {})
+        for k, v in required.items():
+            if str(lbl.get(k)) != str(v):
+                return False
+        return True
+
+    def render_title(self, context: Mapping[str, Any] | None = None) -> str:
+        ctx = dict(context or {})
+        out = str(self.incident_title_template or "Incident: {{title}}")
+        for k, v in ctx.items():
+            out = out.replace("{{" + str(k) + "}}", str(v))
+        return out[:255]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "enabled": self.enabled,
+            "priority": self.priority,
+            "match_severities_json": self.match_severities_json or [],
+            "match_rule_ids_json": self.match_rule_ids_json or [],
+            "match_labels_json": self.match_labels_json or {},
+            "incident_title_template": self.incident_title_template,
+            "incident_severity": self.incident_severity,
+            "incident_priority": self.incident_priority,
+            "escalation_policy_id": self.escalation_policy_id,
+            "auto_assign_user_id": self.auto_assign_user_id,
+            "stop_processing": self.stop_processing,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class SloDefinition(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
     """Service Level Objective definition with live SLI, error budget, and burn rate."""
 
@@ -1450,6 +1544,7 @@ __all__ = [
     "NotificationDeliveryDeadLetter",
     "NotificationRoutingRule",
     "EscalationExecution",
+    "AlertCorrelationRule",
     "SloDefinition",
     "VALID_RULE_TYPES",
     "VALID_OPERATORS",

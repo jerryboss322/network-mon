@@ -741,6 +741,19 @@ class EscalationExecutionRepository(BaseRepository["EscalationExecution"]):
         return self.list(filters={"incident_id": incident_id}, org_id=org_id)
 
 
+class AlertCorrelationRuleRepository(BaseRepository["AlertCorrelationRule"]):
+    """Repository for alert-to-incident correlation rules."""
+
+    _model_spec = ("app.models.alerting", "AlertCorrelationRule")
+    default_order_by = ("priority", "name")
+
+    def list_enabled(self, *, org_id: str | None = None) -> list[Any]:
+        filters: dict[str, Any] = {}
+        if self._has_column("enabled"):
+            filters["enabled"] = True
+        return self.list(filters=filters, order_by=["priority", "name"], org_id=org_id)
+
+
 class SloRepository(BaseRepository["SloDefinition"]):
     """Repository for Service Level Objective (:class:`SloDefinition`) tracking and error budgets."""
 
@@ -1248,6 +1261,7 @@ __all__ = [
     "NotificationDeadLetterRepository",
     "NotificationRoutingRuleRepository",
     "EscalationExecutionRepository",
+    "AlertCorrelationRuleRepository",
     "OnCallScheduleRepository",
     "PlaybookRepository",
     "ReportRepository",
