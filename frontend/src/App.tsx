@@ -10,6 +10,7 @@ import Alerting from "@/pages/Alerting";
 import AlertSilences from "@/pages/AlertSilences";
 import Automation from "@/pages/Automation";
 import Reports from "@/pages/Reports";
+import ReportBuilder from "@/pages/ReportBuilder";
 import Inventory from "@/pages/Inventory";
 import Ipam from "@/pages/Ipam";
 import Administration from "@/pages/Administration";
@@ -39,6 +40,7 @@ export default function App() {
         <Route path="/alerting/silences" element={<AlertSilences />} />
         <Route path="/automation" element={<Automation />} />
         <Route path="/reports" element={<Reports />} />
+        <Route path="/reports/builder" element={<ReportBuilder />} />
         <Route path="/inventory" element={<Inventory />} />
         <Route path="/ipam" element={<Ipam />} />
         <Route path="/administration" element={<Administration />} />
