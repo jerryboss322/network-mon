@@ -399,11 +399,12 @@ class MaintenanceWindow(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedM
             return 0.0
         return round(max(0.0, (end - start).total_seconds() / 60.0), 2)
 
-    def is_in_effect(self, *, at: datetime | None = None) -> bool:
-        """Return True when this maintenance window is active at ``at`` (default: now)."""
+    @property
+    def is_in_effect(self) -> bool:
+        """Return True when this maintenance window is active at the current UTC time."""
         if self.is_active is False:
             return False
-        ref = _ensure_utc(at) or utcnow()
+        ref = utcnow()
         start = _ensure_utc(self.starts_at)
         end = _ensure_utc(self.ends_at)
         if start is None or end is None:
@@ -450,7 +451,7 @@ class MaintenanceWindow(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedM
             "suppress_alerts": self.suppress_alerts,
             "created_by_user_id": self.created_by_user_id,
             "is_active": self.is_active,
-            "is_in_effect": self.is_in_effect(),
+            "is_in_effect": self.is_in_effect,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 

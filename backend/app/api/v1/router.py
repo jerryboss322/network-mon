@@ -23,6 +23,9 @@ Combines all Phase 2 platform domains under a single versioned ``APIRouter``:
   collector agent registration, heartbeats, and high-throughput batch ingestion.
 - **Real-Time Streaming & Snapshots** (``app.api.v1.ws``): multi-tenant
   WebSocket event streaming and serverless HTTP polling snapshot fallback.
+- **Alerting & Incidents** (``app.api.v1.alerting``): alert rule CRUD,
+  deterministic rule evaluation, alert lifecycle, maintenance suppression,
+  incident workflows, and notification configuration.
 """
 
 from __future__ import annotations
@@ -33,7 +36,18 @@ from typing import Any
 
 from fastapi import APIRouter
 
-from app.api.v1 import agents, auth, devices, health, ipam, sites, telemetry, users, ws
+from app.api.v1 import (
+    agents,
+    alerting,
+    auth,
+    devices,
+    health,
+    ipam,
+    sites,
+    telemetry,
+    users,
+    ws,
+)
 
 logger = logging.getLogger("netpulse.api.v1.router")
 
@@ -111,6 +125,15 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
             "a serverless-friendly HTTP polling snapshot endpoint."
         ),
     },
+    {
+        "name": "Alerting & Incidents",
+        "description": (
+            "Threshold, anomaly, composite, availability, syslog, BGP, and SLO-burn "
+            "alert rules; deterministic evaluation with consecutive-breach and cooldown "
+            "semantics; alert acknowledgement and resolution; maintenance-window "
+            "suppression; incident workflows; and notification configuration."
+        ),
+    },
 ]
 
 
@@ -139,6 +162,7 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("telemetry", "Telemetry, Probes & Diagnostics", telemetry.router),
     ("agents", "Edge Agents & Ingestion", agents.router),
     ("ws", "Real-Time Streaming & Snapshots", ws.router),
+    ("alerting", "Alerting & Incidents", alerting.router),
 )
 
 
