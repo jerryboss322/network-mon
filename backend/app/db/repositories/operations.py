@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from app.models.alerting import (
         AlertEvent,
         AlertRule,
+        AlertSilence,
         EscalationPolicy,
         Incident,
         IncidentTimelineEntry,
@@ -752,6 +753,22 @@ class AlertCorrelationRuleRepository(BaseRepository["AlertCorrelationRule"]):
         if self._has_column("enabled"):
             filters["enabled"] = True
         return self.list(filters=filters, order_by=["priority", "name"], org_id=org_id)
+
+
+class AlertSilenceRepository(BaseRepository["AlertSilence"]):
+    """Repository for :class:`AlertSilence` suppression policies."""
+
+    _model_spec = ("app.models.alerting", "AlertSilence")
+    default_order_by = ("priority", "name")
+
+    def list_active(self, *, at: datetime | None = None, org_id: str | None = None) -> list[Any]:
+        now = at or utcnow()
+        start_col = self._resolve_column("starts_at")
+        end_col = self._resolve_column("ends_at")
+        stmt = self._base_query(org_id=org_id).where(and_(start_col <= now, end_col >= now))
+        if self._has_column("is_active"):
+            stmt = stmt.where(self._get_column("is_active").is_(True))
+        return list(self.session.execute(self._apply_ordering(stmt, ["priority", "name"])).scalars().all())
 
 
 class SloRepository(BaseRepository["SloDefinition"]):

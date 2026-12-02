@@ -736,6 +736,12 @@ class AlertEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
         nullable=True,
         index=True,
     )
+    suppressed_by_silence_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("alert_silences.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     incident_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("incidents.id", ondelete="SET NULL"),
@@ -818,6 +824,7 @@ class AlertEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
             "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
             "duration_seconds": self.duration_seconds,
             "suppressed_by_maintenance_id": self.suppressed_by_maintenance_id,
+            "suppressed_by_silence_id": self.suppressed_by_silence_id,
             "incident_id": self.incident_id,
         }
 
@@ -826,6 +833,116 @@ class AlertEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
             f"<AlertEvent id={self.id!r} severity={self.severity!r} "
             f"status={self.status!r} title={self.title!r}>"
         )
+
+
+# ---------------------------------------------------------------------------
+# Alert Silences
+# ---------------------------------------------------------------------------
+
+
+class AlertSilence(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Operator-defined suppression policy for matching alert events."""
+
+    __tablename__ = "alert_silences"
+    __table_args__ = (
+        CheckConstraint("ends_at > starts_at", name="alert_silence_ends_after_starts"),
+        Index("ix_alert_silences_org_active_window", "org_id", "is_active", "starts_at", "ends_at"),
+        Index("ix_alert_silences_org_priority", "org_id", "priority"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    match_severities_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_rule_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_labels_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    match_device_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_site_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    @validates("match_severities_json", "match_rule_ids_json", "match_device_ids_json", "match_site_ids_json")
+    def _validate_match_lists(self, _key: str, value: Any) -> list[str]:
+        return [str(v).strip().lower() if isinstance(v, str) else str(v) for v in _coerce_json_list(value)]
+
+    @validates("match_labels_json")
+    def _validate_match_labels(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    @property
+    def is_in_effect(self) -> bool:
+        if not self.is_active:
+            return False
+        ref = utcnow()
+        start = _ensure_utc(self.starts_at)
+        end = _ensure_utc(self.ends_at)
+        if start is None or end is None:
+            return False
+        return start <= ref <= end
+
+    def matches(
+        self,
+        *,
+        severity: str | None = None,
+        rule_id: str | None = None,
+        device_id: str | None = None,
+        site_id: str | None = None,
+        labels: Mapping[str, Any] | None = None,
+        at: datetime | None = None,
+    ) -> bool:
+        ref = _ensure_utc(at) or utcnow()
+        start = _ensure_utc(self.starts_at)
+        end = _ensure_utc(self.ends_at)
+        if not self.is_active or start is None or end is None or not (start <= ref <= end):
+            return False
+        if self.match_severities_json and str(severity or "").lower() not in set(self.match_severities_json):
+            return False
+        if self.match_rule_ids_json and str(rule_id or "") not in set(self.match_rule_ids_json):
+            return False
+        if self.match_device_ids_json and str(device_id or "") not in set(self.match_device_ids_json):
+            return False
+        if self.match_site_ids_json and str(site_id or "") not in set(self.match_site_ids_json):
+            return False
+        incoming = {str(k): str(v) for k, v in dict(labels or {}).items()}
+        for k, v in (self.match_labels_json or {}).items():
+            if incoming.get(str(k)) != str(v):
+                return False
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "match_severities_json": self.match_severities_json or [],
+            "match_rule_ids_json": self.match_rule_ids_json or [],
+            "match_labels_json": self.match_labels_json or {},
+            "match_device_ids_json": self.match_device_ids_json or [],
+            "match_site_ids_json": self.match_site_ids_json or [],
+            "starts_at": self.starts_at.isoformat() if self.starts_at else None,
+            "ends_at": self.ends_at.isoformat() if self.ends_at else None,
+            "is_active": self.is_active,
+            "priority": self.priority,
+            "reason": self.reason,
+            "created_by_user_id": self.created_by_user_id,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
 
 
 # ---------------------------------------------------------------------------

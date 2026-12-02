@@ -20,6 +20,30 @@ from app.core.config import (
     Settings,
     get_settings,
 )
+from app.core.config_validation import (
+    ValidationIssue,
+    ValidationReport,
+    validate_settings,
+)
+from app.core.features import (
+    FeatureFlag,
+    FeatureFlagRegistry,
+    get_feature_flags,
+    reset_feature_flags,
+)
+from app.core.jobs import (
+    AsyncJobQueue,
+    Job,
+    JobResult,
+    JobStatus,
+    ScheduledJob,
+    Scheduler,
+    Worker,
+    WorkerStats,
+    compute_backoff,
+    cron_next,
+    parse_cron,
+)
 from app.core.events import (
     DeadLetterEntry,
     Event,
@@ -210,6 +234,27 @@ __all__ = [
     "SecuritySettings",
     "Settings",
     "get_settings",
+    # config validation
+    "ValidationIssue",
+    "ValidationReport",
+    "validate_settings",
+    # feature flags
+    "FeatureFlag",
+    "FeatureFlagRegistry",
+    "get_feature_flags",
+    "reset_feature_flags",
+    # jobs
+    "AsyncJobQueue",
+    "Job",
+    "JobResult",
+    "JobStatus",
+    "ScheduledJob",
+    "Scheduler",
+    "Worker",
+    "WorkerStats",
+    "compute_backoff",
+    "cron_next",
+    "parse_cron",
     # exceptions
     "AuthenticationError",
     "AuthorizationError",

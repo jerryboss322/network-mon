@@ -9,6 +9,7 @@ service methods flush so generated identifiers and constraints are available.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -26,6 +27,7 @@ from app.alerting.evaluator import (
     evaluate_rule,
     utcnow,
 )
+from app.alerting.notifier import NotificationDispatcher, build_default_dispatcher
 from app.alerting.runtime import get_rule_evaluator
 from app.core.events import (
     alert_acknowledged_event,
@@ -40,6 +42,7 @@ from app.db.repositories.operations import (
     AlertCorrelationRuleRepository,
     AlertEventRepository,
     AlertRuleRepository,
+    AlertSilenceRepository,
     EscalationExecutionRepository,
     EscalationPolicyRepository,
     IncidentRepository,
@@ -65,6 +68,8 @@ from app.schemas.alerts import (
     AlertRuleRead,
     AlertRuleTestRequest,
     AlertRuleUpdate,
+    AlertSilenceCreate,
+    AlertSilenceUpdate,
     AlertStatsRead,
     AlertSuppressRequest,
     EscalationExecuteRequest,
@@ -172,6 +177,31 @@ def _decision_read(decision: EvaluationDecision) -> EvaluationDecisionRead:
     return EvaluationDecisionRead.model_validate(decision)
 
 
+def _channel_config(raw: Any) -> dict[str, Any]:
+    """Parse a channel's ``encrypted_config`` into a plain dict."""
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            return {}
+    return {}
+
+
+def _has_real_config(channel_type: str, cfg: dict[str, Any]) -> bool:
+    """Return True when ``cfg`` carries enough detail for a real delivery."""
+    if channel_type in {"webhook", "slack"}:
+        return bool(str(cfg.get("url") or "").strip())
+    if channel_type == "pagerduty":
+        return bool(str(cfg.get("routing_key") or "").strip())
+    if channel_type == "email":
+        return bool(str(cfg.get("host") or "").strip()) and bool(cfg.get("to"))
+    return False
+
+
 class AlertingService:
     """Rule CRUD, evaluation, alert lifecycle, and maintenance orchestration."""
 
@@ -183,17 +213,20 @@ class AlertingService:
         actor_user_id: str | None = None,
         actor_email: str | None = None,
         evaluator: RuleEvaluator | None = None,
+        notifier: NotificationDispatcher | None = None,
     ) -> None:
         self.db = db
         self.org_id = org_id
         self.actor_user_id = actor_user_id
         self.actor_email = actor_email
         self.evaluator = evaluator or get_rule_evaluator()
+        self.notifier = notifier or build_default_dispatcher()
         self.rules = AlertRuleRepository(db, org_id=org_id)
         self.events = AlertEventRepository(db, org_id=org_id)
         self.incidents = IncidentRepository(db, org_id=org_id)
         self.windows = MaintenanceWindowRepository(db, org_id=org_id)
         self.maintenance = self.windows
+        self.silences = AlertSilenceRepository(db, org_id=org_id)
         self.escalations = EscalationPolicyRepository(db, org_id=org_id)
         self.escalation_executions = EscalationExecutionRepository(db, org_id=org_id)
         self.correlation_rules = AlertCorrelationRuleRepository(db, org_id=org_id)
@@ -383,21 +416,26 @@ class AlertingService:
                     context_metrics=context,
                 )
 
-                window = self.find_active_window(
+                suppressor = self.find_active_suppressor(
                     device_id=obs.device_id,
                     site_id=obs.site_id,
                     tags=obs.tags,
+                    severity=decision.severity,
+                    rule_id=rule.id,
+                    labels=decision.labels,
                     at=decision.evaluated_at,
                 )
-                if window is not None and decision.status == "firing":
+                if suppressor is not None and decision.status == "firing":
+                    kind, obj = suppressor
                     decision = replace(
                         decision,
                         suppressed=True,
                         should_notify=False,
                         metadata={
                             **dict(decision.metadata),
-                            "maintenance_window_id": window.id,
-                            "maintenance_window_name": window.name,
+                            "suppression_kind": kind,
+                            "suppression_id": getattr(obj, "id", None),
+                            "suppression_name": getattr(obj, "name", None),
                         },
                     )
 
@@ -405,7 +443,7 @@ class AlertingService:
                     if decision.suppressed:
                         suppressed += 1
                         if payload.persist:
-                            self._persist_suppressed(decision, rule, obs, window)
+                            self._persist_suppressed(decision, rule, obs, suppressor)
                     else:
                         firing += 1
                         if payload.persist:
@@ -489,36 +527,45 @@ class AlertingService:
         decision: EvaluationDecision,
         rule: Any,
         observation: Observation,
-        window: Any,
+        suppressor: Any,
     ) -> Any:
+        kind, obj = suppressor if isinstance(suppressor, tuple) else ("maintenance_window", suppressor)
+        suppression_id = getattr(obj, "id", None) if obj is not None else None
+        suppression_name = getattr(obj, "name", "suppression")
         existing = self.events.get_one_by(
             filters={"fingerprint": decision.fingerprint, "status": "suppressed"},
             org_id=self.org_id,
         )
+        patch = {
+            "metric_value": observation.value,
+            "threshold_value": decision.threshold,
+            "message": decision.message,
+            "labels_json": dict(decision.labels),
+        }
         if existing is not None:
-            self.events.update(
-                existing,
-                {
-                    "metric_value": observation.value,
-                    "threshold_value": decision.threshold,
-                    "message": decision.message,
-                    "labels_json": dict(decision.labels),
-                },
-            )
+            if kind == "alert_silence":
+                patch["suppressed_by_silence_id"] = suppression_id
+            else:
+                patch["suppressed_by_maintenance_id"] = suppression_id
+            self.events.update(existing, patch)
             return existing
         data = build_alert_event_data(decision, RuleSpec.from_orm(rule), observation)
         data["status"] = "suppressed"
-        data["suppressed_by_maintenance_id"] = window.id if window is not None else None
+        if kind == "alert_silence":
+            data["suppressed_by_silence_id"] = suppression_id
+        else:
+            data["suppressed_by_maintenance_id"] = suppression_id
         event = self.events.create(data)
         self.db.flush()
         self._audit(
             action=AuditAction.ALERT_SILENCE,
             resource_type="alert_event",
             resource_id=event.id,
-            summary=f"Alert suppressed by maintenance window: {decision.message}",
+            summary=f"Alert suppressed by {kind.replace('_', ' ')} '{suppression_name}': {decision.message}",
             details={
                 "rule_id": rule.id,
-                "maintenance_window_id": window.id if window is not None else None,
+                "suppression_kind": kind,
+                "suppression_id": suppression_id,
             },
         )
         return event
@@ -663,40 +710,51 @@ class AlertingService:
 
     def suppress_alert(self, alert_id: str, payload: AlertSuppressRequest) -> Any:
         event = self.get_alert(alert_id)
-        window = self.windows.get_by_id_or_raise(
-            payload.maintenance_window_id, org_id=self.org_id
-        )
-        if not window.is_in_effect:
-            raise ValidationError(
-                "Maintenance window is not currently in effect",
-                error_code="MAINTENANCE_WINDOW_NOT_ACTIVE",
-                details={"maintenance_window_id": window.id},
-            )
         if event.status == "resolved":
             raise ConflictError(
                 "Resolved alerts cannot be suppressed",
                 error_code="ALERT_ALREADY_RESOLVED",
             )
-        self.events.update(
-            event,
-            {
-                "status": "suppressed",
-                "suppressed_by_maintenance_id": window.id,
-            },
-        )
+        patch: dict[str, Any] = {"status": "suppressed"}
+        details: dict[str, Any] = {}
+        if payload.silence_id:
+            silence = self.silences.get_by_id_or_raise(payload.silence_id, org_id=self.org_id)
+            if not silence.is_in_effect:
+                raise ValidationError(
+                    "Alert silence is not currently in effect",
+                    error_code="ALERT_SILENCE_NOT_ACTIVE",
+                    details={"silence_id": silence.id},
+                )
+            patch["suppressed_by_silence_id"] = silence.id
+            label = f"alert silence '{silence.name}'"
+            details["silence_id"] = silence.id
+        else:
+            window = self.windows.get_by_id_or_raise(
+                payload.maintenance_window_id, org_id=self.org_id
+            )
+            if not window.is_in_effect:
+                raise ValidationError(
+                    "Maintenance window is not currently in effect",
+                    error_code="MAINTENANCE_WINDOW_NOT_ACTIVE",
+                    details={"maintenance_window_id": window.id},
+                )
+            patch["suppressed_by_maintenance_id"] = window.id
+            label = f"maintenance window '{window.name}'"
+            details["maintenance_window_id"] = window.id
+        self.events.update(event, patch)
         self.db.flush()
         self._record_incident_timeline(
             event,
             entry_type="comment",
-            message=f"Alert suppressed by maintenance window '{window.name}'"
+            message=f"Alert suppressed by {label}"
             + (f": {payload.reason}" if payload.reason else ""),
         )
         self._audit(
             action=AuditAction.ALERT_SILENCE,
             resource_type="alert_event",
             resource_id=event.id,
-            summary=f"Alert suppressed via maintenance window '{window.name}'",
-            details={"maintenance_window_id": window.id},
+            summary=f"Alert suppressed via {label}",
+            details=details,
         )
         return self.get_alert(alert_id)
 
@@ -735,6 +793,120 @@ class AlertingService:
             )
         except Exception:
             logger.debug("Incident timeline update skipped for %s", incident_id, exc_info=True)
+
+    # ── Alert silences ──────────────────────────────────────────────────────
+
+    def _silence_payload(self, payload: AlertSilenceCreate) -> dict[str, Any]:
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["created_by_user_id"] = self.actor_user_id
+        data["starts_at"] = ensure_utc(payload.starts_at)
+        data["ends_at"] = ensure_utc(payload.ends_at)
+        data["match_severities_json"] = [str(s).lower() for s in (data.pop("match_severities", []) or [])]
+        data["match_rule_ids_json"] = data.pop("match_rule_ids", []) or []
+        data["match_labels_json"] = data.pop("match_labels", {}) or {}
+        data["match_device_ids_json"] = data.pop("match_device_ids", []) or []
+        data["match_site_ids_json"] = data.pop("match_site_ids", []) or []
+        return data
+
+    def _silence_patch(self, payload: AlertSilenceUpdate) -> dict[str, Any]:
+        data = payload.model_dump(mode="json", exclude_unset=True)
+        if "match_severities" in data:
+            data["match_severities_json"] = [str(s).lower() for s in (data.pop("match_severities") or [])]
+        if "match_rule_ids" in data:
+            data["match_rule_ids_json"] = data.pop("match_rule_ids") or []
+        if "match_labels" in data:
+            data["match_labels_json"] = data.pop("match_labels") or {}
+        if "match_device_ids" in data:
+            data["match_device_ids_json"] = data.pop("match_device_ids") or []
+        if "match_site_ids" in data:
+            data["match_site_ids_json"] = data.pop("match_site_ids") or []
+        if "starts_at" in data:
+            data["starts_at"] = ensure_utc(data["starts_at"])
+        if "ends_at" in data:
+            data["ends_at"] = ensure_utc(data["ends_at"])
+        return data
+
+    def create_silence(self, payload: AlertSilenceCreate) -> Any:
+        existing = self.silences.get_one_by(filters={"name": payload.name}, org_id=self.org_id)
+        if existing is not None:
+            raise ConflictError(
+                f"Alert silence '{payload.name}' already exists",
+                error_code="ALERT_SILENCE_NAME_CONFLICT",
+            )
+        silence = self.silences.create(self._silence_payload(payload))
+        self.db.flush()
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="alert_silence",
+            resource_id=silence.id,
+            summary=f"Created alert silence '{silence.name}'",
+        )
+        return silence
+
+    def get_silence(self, silence_id: str) -> Any:
+        return self.silences.get_by_id_or_raise(silence_id, org_id=self.org_id)
+
+    def list_silences(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        active: bool | None = None,
+        search: str | None = None,
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if active is not None:
+            filters["is_active"] = active
+        if search:
+            filters["name__icontains"] = search
+        return self.silences.paginate(
+            page=page,
+            page_size=page_size,
+            filters=filters,
+            order_by="priority",
+            org_id=self.org_id,
+        )
+
+    def update_silence(self, silence_id: str, payload: AlertSilenceUpdate) -> Any:
+        silence = self.silences.get_by_id_or_raise(silence_id, org_id=self.org_id)
+        patch = self._silence_patch(payload)
+        if "name" in patch and patch["name"] != silence.name:
+            existing = self.silences.get_one_by(filters={"name": patch["name"]}, org_id=self.org_id)
+            if existing is not None and existing.id != silence.id:
+                raise ConflictError(
+                    f"Alert silence '{patch['name']}' already exists",
+                    error_code="ALERT_SILENCE_NAME_CONFLICT",
+                )
+        if not patch:
+            return silence
+        starts_at = ensure_utc(patch.get("starts_at", silence.starts_at))
+        ends_at = ensure_utc(patch.get("ends_at", silence.ends_at))
+        if ends_at <= starts_at:
+            raise ValidationError(
+                "ends_at must be after starts_at",
+                error_code="ALERT_SILENCE_INVALID_WINDOW",
+            )
+        self.silences.update(silence, patch)
+        self.db.flush()
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="alert_silence",
+            resource_id=silence.id,
+            summary=f"Updated alert silence '{silence.name}'",
+        )
+        return silence
+
+    def delete_silence(self, silence_id: str) -> None:
+        silence = self.silences.get_by_id_or_raise(silence_id, org_id=self.org_id)
+        self.silences.delete(silence)
+        self.db.flush()
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="alert_silence",
+            resource_id=silence.id,
+            summary=f"Deleted alert silence '{silence.name}'",
+        )
 
     # ── Correlation rules ───────────────────────────────────────────────────
 
@@ -1404,6 +1576,31 @@ class AlertingService:
     def test_notification_channel(self, channel_id: str) -> dict[str, Any]:
         channel = self.channels.get_by_id_or_raise(channel_id, org_id=self.org_id)
         now = utcnow()
+        cfg = _channel_config(getattr(channel, "encrypted_config", None))
+        channel_type = str(getattr(channel, "channel_type", "webhook") or "webhook").lower()
+        if _has_real_config(channel_type, cfg) and not cfg.get("simulate_failure"):
+            outcome = self.notifier.dispatch(
+                channel,
+                title="NetPulse test notification",
+                message=f"Test dispatch for {channel_type} channel '{channel.name}'.",
+                severity="info",
+                event_id=f"test-{channel.id}",
+            )
+            ok = outcome.status == "sent"
+            channel.record_test_result(ok=ok, status_label=outcome.status)
+            self.db.flush()
+            return {
+                "channel_id": channel.id,
+                "channel_type": channel.channel_type,
+                "success": ok,
+                "status": outcome.status,
+                "message": (
+                    f"Test dispatch delivered via {channel.channel_type} channel '{channel.name}'."
+                    if ok
+                    else f"Test dispatch failed: {outcome.error}"
+                ),
+                "tested_at": now,
+            }
         channel.record_test_result(ok=True, status_label="ok")
         self.db.flush()
         return {
@@ -1713,40 +1910,54 @@ class AlertingService:
 
         results: list[dict[str, Any]] = []
         for channel in channels:
-            should_fail = False
-            cfg: dict[str, Any] = {}
-            raw_cfg = getattr(channel, "encrypted_config", None)
-            if isinstance(raw_cfg, dict):
-                cfg = raw_cfg
-            elif isinstance(raw_cfg, str) and raw_cfg.strip():
-                try:
-                    import json as _json
-
-                    parsed = _json.loads(raw_cfg)
-                    if isinstance(parsed, dict):
-                        cfg = parsed
-                except Exception:
-                    cfg = {}
+            cfg = _channel_config(getattr(channel, "encrypted_config", None))
             should_fail = bool(cfg.get("simulate_failure"))
+            channel_type = str(getattr(channel, "channel_type", "webhook") or "webhook").lower()
 
-            delivery_status = "failed" if should_fail else "sent"
+            outcome: dict[str, Any]
+            if should_fail:
+                outcome = {
+                    "status": "failed",
+                    "attempts": 1,
+                    "response_code": 500,
+                    "error": "Simulated channel failure",
+                }
+            elif _has_real_config(channel_type, cfg):
+                dispatched = self.notifier.dispatch(
+                    channel,
+                    title=rendered_title,
+                    message=rendered_message,
+                    severity=payload.severity.value if payload.severity else "info",
+                    labels=dict(payload.labels or {}),
+                    context=dict(payload.context or {}),
+                    event_id=payload.alert_event_id,
+                )
+                outcome = dispatched.to_dict()
+            else:
+                outcome = {
+                    "status": "sent",
+                    "attempts": 1,
+                    "response_code": 200,
+                    "error": None,
+                }
+
+            failed = outcome["status"] != "sent"
             delivery = self.deliveries.create(
                 {
                     "org_id": self.org_id,
                     "channel_id": channel.id,
                     "alert_event_id": payload.alert_event_id,
                     "incident_id": payload.incident_id,
-                    "status": delivery_status,
-                    "attempts": 1,
-                    "response_code": 500 if should_fail else 200,
-                    "error_message": "Simulated channel failure" if should_fail else None,
-                    "sent_at": None if should_fail else utcnow(),
+                    "status": outcome["status"],
+                    "attempts": outcome["attempts"],
+                    "response_code": outcome["response_code"],
+                    "error_message": outcome["error"],
+                    "sent_at": None if failed else utcnow(),
                 }
             )
             dead_letter_id = None
-            error = None
-            if should_fail:
-                error = "Simulated channel failure"
+            error = outcome["error"]
+            if failed:
                 dead = self.dead_letters.create(
                     {
                         "org_id": self.org_id,
@@ -1771,8 +1982,8 @@ class AlertingService:
                 {
                     "delivery_id": delivery.id,
                     "channel_id": channel.id,
-                    "status": delivery_status,
-                    "attempts": 1,
+                    "status": outcome["status"],
+                    "attempts": outcome["attempts"],
                     "dead_letter_id": dead_letter_id,
                     "error": error,
                 }
@@ -1890,6 +2101,37 @@ class AlertingService:
 
     def upcoming_windows(self, *, within_days: int = 14) -> list[Any]:
         return self.windows.list_upcoming(within_days=within_days, org_id=self.org_id)
+
+    def find_active_suppressor(
+        self,
+        *,
+        device_id: str | None = None,
+        site_id: str | None = None,
+        tags: Iterable[str] | None = None,
+        severity: str | None = None,
+        rule_id: str | None = None,
+        labels: Mapping[str, Any] | None = None,
+        at: datetime | None = None,
+    ) -> tuple[str, Any] | None:
+        for silence in self.silences.list_active(at=at, org_id=self.org_id):
+            if silence.matches(
+                severity=severity,
+                rule_id=rule_id,
+                device_id=device_id,
+                site_id=site_id,
+                labels=labels,
+                at=at,
+            ):
+                return ("alert_silence", silence)
+        window = self.find_active_window(
+            device_id=device_id,
+            site_id=site_id,
+            tags=tags,
+            at=at,
+        )
+        if window is not None:
+            return ("maintenance_window", window)
+        return None
 
     def find_active_window(
         self,

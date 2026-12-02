@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from app.alerting.notifier import DispatchOutcome
 from app.db.seed import DEFAULT_ADMIN_EMAIL, DEFAULT_ADMIN_PASSWORD, seed_enterprise_demo
 from app.db.session import get_session_factory, init_database, reset_engine
 from app.main import create_app
@@ -352,9 +353,20 @@ def test_incident_workflow_api(api_client: TestClient) -> None:
     assert stats.json()["resolved_count"] >= 1
 
 
-def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient) -> None:
+def test_escalation_oncall_notification_and_slo_workflows(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client = api_client
     headers = _auth_headers(client)
+
+    class _FakeNotifier:
+        def dispatch(self, channel: object, **kwargs: object) -> DispatchOutcome:
+            return DispatchOutcome(status="sent", attempts=1, response_code=200)
+
+    monkeypatch.setattr(
+        "app.alerting.lifecycle.build_default_dispatcher",
+        lambda: _FakeNotifier(),
+    )
 
     # Escalation policy
     esc = client.post(
@@ -688,3 +700,87 @@ def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient
     ]:
         resp = client.delete(url, headers=headers)
         assert resp.status_code in (204, 409), resp.text
+
+def test_alert_silence_workflows(api_client: TestClient) -> None:
+    client = api_client
+    headers = _auth_headers(client)
+    now = datetime.now(timezone.utc)
+
+    silence = client.post(
+        "/api/v1/alerting/silences",
+        headers=headers,
+        json={
+            "name": f"Integration Silence {uuid4().hex[:8]}",
+            "description": "Integration test alert silence",
+            "match_severities": ["critical"],
+            "match_labels": {"host": "integration-alert-node"},
+            "starts_at": (now - timedelta(minutes=5)).isoformat(),
+            "ends_at": (now + timedelta(minutes=5)).isoformat(),
+            "is_active": True,
+            "priority": 25,
+            "reason": "Deployment window",
+        },
+    )
+    assert silence.status_code == 201, silence.text
+    silence_id = silence.json()["id"]
+    assert silence.json()["match_labels"] == {"host": "integration-alert-node"}
+
+    fetched = client.get(f"/api/v1/alerting/silences/{silence_id}", headers=headers)
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["priority"] == 25
+
+    listed = client.get("/api/v1/alerting/silences?active=true", headers=headers)
+    assert listed.status_code == 200, listed.text
+    assert any(item["id"] == silence_id for item in listed.json()["items"])
+
+    patched = client.patch(
+        f"/api/v1/alerting/silences/{silence_id}",
+        headers=headers,
+        json={"description": "Updated silence", "priority": 15},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["priority"] == 15
+
+    rule_id, _ = _create_rule(client, headers)
+    evaluated = _evaluate(client, headers, rule_id, value=99.0)
+    assert evaluated["firing"] == 0
+    assert evaluated["suppressed"] == 1
+    assert evaluated["decisions"][0]["suppressed"] is True
+    assert evaluated["decisions"][0]["metadata"]["suppression_kind"] == "alert_silence"
+    assert evaluated["decisions"][0]["metadata"]["suppression_id"] == silence_id
+
+    alerts = client.get(f"/api/v1/alerting/alerts?rule_id={rule_id}", headers=headers)
+    assert alerts.status_code == 200, alerts.text
+    assert alerts.json()["total"] == 1
+    alert = alerts.json()["items"][0]
+    assert alert["status"] == "suppressed"
+    assert alert["suppressed_by_silence_id"] == silence_id
+
+    scoped = client.patch(
+        f"/api/v1/alerting/silences/{silence_id}",
+        headers=headers,
+        json={"match_rule_ids": [rule_id]},
+    )
+    assert scoped.status_code == 200, scoped.text
+
+    manual_rule_id, _ = _create_rule(client, headers)
+    firing = _evaluate(client, headers, manual_rule_id, value=99.0, persist=True)
+    assert firing["firing"] == 1
+    manual_alerts = client.get(f"/api/v1/alerting/alerts?rule_id={manual_rule_id}", headers=headers)
+    assert manual_alerts.status_code == 200, manual_alerts.text
+    active = [item for item in manual_alerts.json()["items"] if item["status"] == "firing"]
+    assert active
+    suppressed = client.post(
+        f"/api/v1/alerting/alerts/{active[0]['id']}/suppress",
+        headers=headers,
+        json={"silence_id": silence_id, "reason": "Manual silence"},
+    )
+    assert suppressed.status_code == 200, suppressed.text
+    assert suppressed.json()["status"] == "suppressed"
+    assert suppressed.json()["suppressed_by_silence_id"] == silence_id
+
+    deleted = client.delete(f"/api/v1/alerting/silences/{silence_id}", headers=headers)
+    assert deleted.status_code == 204, deleted.text
+    missing = client.get(f"/api/v1/alerting/silences/{silence_id}", headers=headers)
+    assert missing.status_code == 404
+

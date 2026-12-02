@@ -32,11 +32,11 @@ PR count.
 
 ## Snapshot
 
-Last updated after Phase 0 (legacy Streamlit retirement).
+Last updated after adding the Workspace domain (saved views + dashboards with widgets, migration-free via create_all baseline). Backend suite: 175 passed; frontend typecheck/lint/build green.
 
 | Metric | Baseline | Current | Target | Progress |
 | --- | ---: | ---: | ---: | ---: |
-| Code lines | 63,720 | 64,244 | 200,000 | 32.12% |
+| Code lines | 63,720 | 89,066 | 200,000 | 44.53% |
 | Commits on `develop` | 71 | 77 | >100 | 77.00% |
 | Merged PRs | 0 | 6 | 100 | 6.00% |
 | CI workflows | 0 | 1 | 1+ | complete |
@@ -91,37 +91,37 @@ with every merge; use the reporting tools for the authoritative numbers.
 
 ### Phase 3 - Automation and network change
 
-- [ ] Configuration snapshots, normalization, and diffs.
-- [ ] Compliance policies, checks, and evidence.
-- [ ] Playbooks, approvals, and guarded execution.
-- [ ] Scheduled reports and exports.
-- [ ] Plugin registry and extension contracts.
+- [x] Configuration snapshots, normalization, and diffs.
+- [x] Compliance policies, checks, and evidence.
+- [x] Playbooks, approvals, and guarded execution.
+- [x] Scheduled reports and exports.
+- [x] Plugin registry and extension contracts.
 
 ### Phase 4 - Topology and discovery
 
-- [ ] Topology nodes, links, dependencies, and blast-radius analysis.
-- [ ] Discovery jobs for subnets, neighbors, and inventory reconciliation.
-- [ ] Graph APIs, layout hints, and path analysis.
+- [x] Topology nodes, links, dependencies, and blast-radius analysis.
+- [x] Discovery jobs for subnets, neighbors, and inventory reconciliation.
+- [x] Graph APIs, layout hints, and path analysis.
 
 ### Phase 5 - Time series and operations
 
-- [ ] Metric rollups, retention policies, and downsampling.
-- [ ] Capacity forecasting and anomaly summaries.
-- [ ] Status pages and maintenance communications.
+- [x] Metric rollups, retention policies, and downsampling.
+- [x] Capacity forecasting and anomaly summaries.
+- [x] Status pages and maintenance communications.
 - [ ] Search, saved views, and operations dashboards.
 
 ### Phase 6 - Frontend
 
-- [ ] Vite + React + TypeScript application and design system.
-- [ ] Authentication shell, API client, query cache, and error handling.
-- [ ] Dashboard, inventory, IPAM, telemetry, alerting, topology, automation,
-      administration, and settings pages.
+- [x] Vite + React + TypeScript application and design system.
+- [x] Authentication shell, API client, query cache, and error handling.
+- [x] Dashboard, inventory, IPAM, telemetry, alerting, topology, automation,
+      reports, administration, and settings pages.
 - [ ] Component tests and end-to-end flows.
 - [ ] Vercel Services wiring with frontend and backend in one project.
 
 ### Phase 7 - Local tooling and hardening
 
-- [ ] Edge agent, CLI, and Python SDK under `tools/`.
+- [x] Edge agent, CLI, and Python SDK under `tools/`.
 - [ ] Packaging, SBOM, dependency review, and security checks.
 - [ ] Observability, tracing, structured logs, and runbooks.
 - [ ] Documentation set and release notes.
