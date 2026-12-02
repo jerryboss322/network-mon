@@ -39,6 +39,7 @@ from app.db.repositories.identity import AuditLogRepository
 from app.db.repositories.operations import (
     AlertEventRepository,
     AlertRuleRepository,
+    EscalationExecutionRepository,
     EscalationPolicyRepository,
     IncidentRepository,
     MaintenanceWindowRepository,
@@ -63,6 +64,7 @@ from app.schemas.alerts import (
     AlertRuleUpdate,
     AlertStatsRead,
     AlertSuppressRequest,
+    EscalationExecuteRequest,
     EscalationPolicyCreate,
     EscalationPolicyUpdate,
     EvaluationDecisionRead,
@@ -190,6 +192,7 @@ class AlertingService:
         self.windows = MaintenanceWindowRepository(db, org_id=org_id)
         self.maintenance = self.windows
         self.escalations = EscalationPolicyRepository(db, org_id=org_id)
+        self.escalation_executions = EscalationExecutionRepository(db, org_id=org_id)
         self.oncall = OnCallScheduleRepository(db, org_id=org_id)
         self.channels = NotificationChannelRepository(db, org_id=org_id)
         self.deliveries = NotificationDeliveryRepository(db, org_id=org_id)
@@ -969,6 +972,119 @@ class AlertingService:
             summary=f"Deleted escalation policy '{policy.name}'",
         )
         self.db.flush()
+
+    def list_escalation_executions(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        policy_id: str | None = None,
+        alert_event_id: str | None = None,
+        incident_id: str | None = None,
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if policy_id:
+            filters["policy_id"] = policy_id
+        if alert_event_id:
+            filters["alert_event_id"] = alert_event_id
+        if incident_id:
+            filters["incident_id"] = incident_id
+        return self.escalation_executions.paginate(
+            page=page, page_size=page_size, filters=filters, order_by="-created_at", org_id=self.org_id
+        )
+
+    def execute_escalation_policy(self, policy_id: str, payload: EscalationExecuteRequest) -> Any:
+        policy = self.escalations.get_by_id_or_raise(policy_id, org_id=self.org_id)
+        steps = list(getattr(policy, "steps_json", []) or [])
+        if not steps:
+            raise ValidationError("Escalation policy has no steps")
+
+        alert_event = None
+        incident = None
+        if payload.alert_event_id:
+            alert_event = self.events.get_by_id_or_raise(payload.alert_event_id, org_id=self.org_id)
+        if payload.incident_id:
+            incident = self.incidents.get_by_id_or_raise(payload.incident_id, org_id=self.org_id)
+        if alert_event is not None and incident is None and getattr(alert_event, "incident_id", None):
+            try:
+                incident = self.incidents.get_by_id_or_raise(alert_event.incident_id, org_id=self.org_id)
+            except Exception:
+                incident = None
+
+        severity = payload.severity.value if payload.severity else getattr(alert_event, "severity", None)
+        labels = dict(getattr(alert_event, "labels_json", {}) or {})
+        labels.update(dict(payload.labels or {}))
+        base_message = payload.message or getattr(alert_event, "message", None) or f"Escalation for policy {policy.name}"
+
+        execution = self.escalation_executions.create(
+            {
+                "org_id": self.org_id,
+                "policy_id": policy.id,
+                "alert_event_id": payload.alert_event_id,
+                "incident_id": payload.incident_id,
+                "status": "running",
+                "current_step": 0,
+                "total_steps": len(steps),
+                "cycle": 1,
+                "next_due_at": utcnow(),
+                "execution_log_json": [],
+            }
+        )
+
+        for idx, step in enumerate(steps, start=1):
+            channel_ids = []
+            targets = step.get("targets") or []
+            for t in targets:
+                if isinstance(t, dict) and t.get("target_type") == "channel" and t.get("target_id"):
+                    cid = str(t["target_id"])
+                    if cid not in channel_ids:
+                        channel_ids.append(cid)
+            dispatch_result = self.dispatch_notification(
+                NotificationDispatchRequest(
+                    channel_ids=channel_ids,
+                    alert_event_id=payload.alert_event_id,
+                    incident_id=payload.incident_id,
+                    severity=payload.severity,
+                    title=f"Escalation: {policy.name} step {idx}",
+                    message=f"[Step {idx}/{len(steps)}] {base_message}",
+                    labels=labels,
+                    context={"escalation_policy_id": policy.id, "escalation_step": idx},
+                )
+            )
+            execution.append_log(
+                {
+                    "step_order": idx,
+                    "delay_minutes": step.get("delay_minutes", 0),
+                    "channel_ids": channel_ids,
+                    "dispatch_count": len(dispatch_result),
+                    "dispatched_at": utcnow().isoformat(),
+                }
+            )
+            execution.current_step = idx
+            execution.last_executed_at = utcnow()
+
+        execution.status = "completed"
+        execution.next_due_at = None
+        if incident is not None and getattr(incident, "status", None) == "open":
+            try:
+                self.incidents.update(incident, {"status": "investigating"})
+                incident.add_timeline_entry(
+                    entry_type="escalation",
+                    message=f"Escalation policy '{policy.name}' executed",
+                    actor=self.actor_label,
+                )
+            except Exception:
+                logger.debug("Failed to update incident during escalation", exc_info=True)
+
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="escalation_execution",
+            resource_id=execution.id,
+            summary=f"Executed escalation policy '{policy.name}'",
+            details={"steps": len(steps), "policy_id": policy.id},
+        )
+        self.db.flush()
+        return execution
 
     # ── On-call schedules ───────────────────────────────────────────────────
 

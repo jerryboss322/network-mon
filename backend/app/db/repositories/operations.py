@@ -724,6 +724,23 @@ class NotificationRoutingRuleRepository(BaseRepository["NotificationRoutingRule"
         return self.list(filters=filters, order_by=["priority", "name"], org_id=org_id)
 
 
+class EscalationExecutionRepository(BaseRepository["EscalationExecution"]):
+    """Repository for escalation execution records."""
+
+    _model_spec = ("app.models.alerting", "EscalationExecution")
+    default_order_by = ("-created_at",)
+
+    def list_for_alert(self, alert_event_id: str, *, org_id: str | None = None) -> list[Any]:
+        if not self._has_column("alert_event_id"):
+            return []
+        return self.list(filters={"alert_event_id": alert_event_id}, org_id=org_id)
+
+    def list_for_incident(self, incident_id: str, *, org_id: str | None = None) -> list[Any]:
+        if not self._has_column("incident_id"):
+            return []
+        return self.list(filters={"incident_id": incident_id}, org_id=org_id)
+
+
 class SloRepository(BaseRepository["SloDefinition"]):
     """Repository for Service Level Objective (:class:`SloDefinition`) tracking and error budgets."""
 
@@ -1230,6 +1247,7 @@ __all__ = [
     "NotificationTemplateRepository",
     "NotificationDeadLetterRepository",
     "NotificationRoutingRuleRepository",
+    "EscalationExecutionRepository",
     "OnCallScheduleRepository",
     "PlaybookRepository",
     "ReportRepository",

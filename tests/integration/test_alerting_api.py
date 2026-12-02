@@ -582,6 +582,26 @@ def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient
     assert routed_body["total"] == 1
     assert routed_body["deliveries"][0]["channel_id"] == ch_id
 
+    # Escalation execution
+    exec_resp = client.post(
+        f"/api/v1/alerting/escalation-policies/{esc_id}/execute",
+        headers=headers,
+        json={
+            "severity": "critical",
+            "labels": {"team": "noc"},
+            "message": "Escalate critical incident",
+        },
+    )
+    assert exec_resp.status_code == 200, exec_resp.text
+    exec_body = exec_resp.json()
+    assert exec_body["policy_id"] == esc_id
+    assert exec_body["status"] == "completed"
+    assert exec_body["total_steps"] >= 1
+
+    exec_list = client.get("/api/v1/alerting/escalation-executions", headers=headers)
+    assert exec_list.status_code == 200, exec_list.text
+    assert any(item["id"] == exec_body["id"] for item in exec_list.json()["items"])
+
     # Cleanup
     for url in [
         f"/api/v1/alerting/notification-routing-rules/{route_rule_id}",
