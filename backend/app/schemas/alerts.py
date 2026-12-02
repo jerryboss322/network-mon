@@ -285,6 +285,7 @@ class AlertEventRead(BaseSchema):
     resolved_at: UTCDatetime | None = None
     duration_seconds: float = 0.0
     suppressed_by_maintenance_id: str | None = None
+    suppressed_by_silence_id: str | None = None
     incident_id: str | None = None
     created_at: UTCDatetime
 
@@ -309,8 +310,15 @@ class AlertResolveRequest(BaseSchema):
 
 
 class AlertSuppressRequest(BaseSchema):
-    maintenance_window_id: str
+    maintenance_window_id: str | None = None
+    silence_id: str | None = None
     reason: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> Self:
+        if bool(self.maintenance_window_id) == bool(self.silence_id):
+            raise ValueError("Provide exactly one of maintenance_window_id or silence_id")
+        return self
 
 
 class AlertStatsRead(BaseSchema):
@@ -1113,6 +1121,72 @@ class SloBurnRateReport(BaseSchema):
     generated_at: UTCDatetime
 
 
+class AlertSilenceCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    match_severities: list[AlertSeverity] = Field(default_factory=list)
+    match_rule_ids: list[str] = Field(default_factory=list)
+    match_labels: dict[str, Any] = Field(default_factory=dict)
+    match_device_ids: list[str] = Field(default_factory=list)
+    match_site_ids: list[str] = Field(default_factory=list)
+    starts_at: datetime
+    ends_at: datetime
+    is_active: bool = True
+    priority: int = Field(default=100, ge=0, le=10_000)
+    reason: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _validate_window(self) -> Self:
+        if self.ends_at <= self.starts_at:
+            raise ValueError("ends_at must be after starts_at")
+        return self
+
+
+class AlertSilenceUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    match_severities: list[AlertSeverity] | None = None
+    match_rule_ids: list[str] | None = None
+    match_labels: dict[str, Any] | None = None
+    match_device_ids: list[str] | None = None
+    match_site_ids: list[str] | None = None
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    is_active: bool | None = None
+    priority: int | None = Field(default=None, ge=0, le=10_000)
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+class AlertSilenceRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    description: str | None = None
+    match_severities: list[str] = Field(default_factory=list, validation_alias=AliasChoices("match_severities", "match_severities_json"))
+    match_rule_ids: list[str] = Field(default_factory=list, validation_alias=AliasChoices("match_rule_ids", "match_rule_ids_json"))
+    match_labels: dict[str, Any] = Field(default_factory=dict, validation_alias=AliasChoices("match_labels", "match_labels_json"))
+    match_device_ids: list[str] = Field(default_factory=list, validation_alias=AliasChoices("match_device_ids", "match_device_ids_json"))
+    match_site_ids: list[str] = Field(default_factory=list, validation_alias=AliasChoices("match_site_ids", "match_site_ids_json"))
+    starts_at: UTCDatetime
+    ends_at: UTCDatetime
+    is_active: bool
+    priority: int
+    reason: str | None = None
+    created_by_user_id: str | None = None
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class AlertSilencePage(BaseSchema):
+    items: list[AlertSilenceRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 __all__ = [
     "AlertAcknowledgeRequest",
     "AlertEvaluationRequest",
@@ -1129,6 +1203,10 @@ __all__ = [
     "AlertRuleType",
     "AlertRuleUpdate",
     "AlertSeverity",
+    "AlertSilenceCreate",
+    "AlertSilencePage",
+    "AlertSilenceRead",
+    "AlertSilenceUpdate",
     "AlertStatsRead",
     "AlertStatus",
     "AlertSuppressRequest",

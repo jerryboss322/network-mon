@@ -40,13 +40,18 @@ from app.api.v1 import (
     agents,
     alerting,
     auth,
+    automation,
     devices,
     health,
     ipam,
+    search,
     sites,
     telemetry,
+    timeseries,
+    topology,
     users,
     ws,
+    workspace,
 )
 
 logger = logging.getLogger("netpulse.api.v1.router")
@@ -134,6 +139,40 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
             "suppression; incident workflows; and notification configuration."
         ),
     },
+    {
+        "name": "Automation & Governance",
+        "description": (
+            "Versioned device configuration backups with SHA-256 drift detection and "
+            "risk-scored unified diffs; declarative CIS/NIST/PCI/custom compliance "
+            "policies with scored per-device evaluations and fleet posture; multi-step "
+            "remediation playbooks with a deterministic step executor and run history; "
+            "recurring report schedules and generated artifacts; and an extensible "
+            "plugin registry with secret redaction."
+        ),
+    },
+    {
+        "name": "Time Series & Operations",
+        "description": (
+            "Metric rollup series queries with deterministic downsampling, metric "
+            "catalog and retention governance, least-squares capacity forecasting with "
+            "R² goodness-of-fit, z-score anomaly detection, and fleet availability "
+            "status pages computed from ICMP telemetry."
+        ),
+    },
+    {
+        "name": "Search",
+        "description": (
+            "Cross-entity, tenant-scoped search across devices, subnets, alert "
+            "events, and incidents returning a unified result list."
+        ),
+    },
+    {
+        "name": "Workspace",
+        "description": (
+            "Operator workspace state: saved views (named, reusable queries over "
+            "an entity type) and dashboards with configurable widgets and layout."
+        ),
+    },
 ]
 
 
@@ -163,6 +202,11 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("agents", "Edge Agents & Ingestion", agents.router),
     ("ws", "Real-Time Streaming & Snapshots", ws.router),
     ("alerting", "Alerting & Incidents", alerting.router),
+    ("topology", "Topology & Discovery", topology.router),
+    ("automation", "Automation & Governance", automation.router),
+    ("timeseries", "Time Series & Operations", timeseries.router),
+    ("search", "Search", search.router),
+    ("workspace", "Workspace", workspace.router),
 )
 
 

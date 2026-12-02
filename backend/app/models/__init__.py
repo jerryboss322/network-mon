@@ -6,6 +6,7 @@ Importing this package ensures every table is registered on ``Base.metadata``.
 from app.models.alerting import (
     AlertEvent,
     AlertRule,
+    AlertSilence,
     EscalationPolicy,
     Incident,
     IncidentTimelineEntry,
@@ -61,6 +62,7 @@ from app.models.enums import (
     SyslogSeverity,
     TopologyLinkType,
     UserRole,
+    WorkspaceViewType,
 )
 from app.models.identity import (
     ApiKey,
@@ -102,6 +104,7 @@ from app.models.topology import (
     TopologyLink,
     TopologyNode,
 )
+from app.models.workspace import Dashboard, DashboardWidget, SavedView
 
 __all__ = [
     # Enums
@@ -139,6 +142,7 @@ __all__ = [
     "SyslogSeverity",
     "TopologyLinkType",
     "UserRole",
+    "WorkspaceViewType",
     # Identity
     "Organization",
     "User",
@@ -196,4 +200,8 @@ __all__ = [
     "ScheduledReport",
     "GeneratedReport",
     "PluginRegistration",
+    # Workspace
+    "SavedView",
+    "Dashboard",
+    "DashboardWidget",
 ]

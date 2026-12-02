@@ -759,6 +759,15 @@ _SYSLOG_CODE_TO_FACILITY: dict[int, SyslogFacility] = {
 }
 
 
+class WorkspaceViewType(StrEnum):
+    """Presentation mode for a saved workspace view."""
+
+    LIST = "list"
+    TABLE = "table"
+    BOARD = "board"
+    CALENDAR = "calendar"
+
+
 class SyslogSeverity(StrEnum):
     """RFC 5424 syslog severity levels (codes 0..7, lower is more severe)."""
 
@@ -864,6 +873,7 @@ __all__ = [
     "SyslogSeverity",
     "TopologyLinkType",
     "UserRole",
+    "WorkspaceViewType",
     "enum_values",
     "parse_enum",
 ]

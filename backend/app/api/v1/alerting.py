@@ -32,6 +32,10 @@ from app.schemas.alerts import (
     AlertRuleRead,
     AlertRuleTestRequest,
     AlertRuleUpdate,
+    AlertSilenceCreate,
+    AlertSilencePage,
+    AlertSilenceRead,
+    AlertSilenceUpdate,
     AlertStatsRead,
     AlertSuppressRequest,
     EscalationPolicyCreate,
@@ -188,6 +192,18 @@ def _escalation_execution_page(page: object) -> EscalationExecutionPage:
 def _correlation_page(page: object) -> AlertCorrelationRulePage:
     return AlertCorrelationRulePage(
         items=[AlertCorrelationRuleRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _silence_page(page: object) -> AlertSilencePage:
+    return AlertSilencePage(
+        items=[AlertSilenceRead.model_validate(item) for item in page.items],
         total=page.total,
         page=page.page,
         page_size=page.page_size,
@@ -889,6 +905,87 @@ def delete_correlation_rule(
 ) -> Response:
     service = _service(db, auth)
     service.delete_correlation_rule(rule_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ── Alert Silences ───────────────────────────────────────────────────────────
+
+
+@router.get("/silences", response_model=AlertSilencePage)
+def list_silences(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    active: bool | None = Query(None),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertSilencePage:
+    result = _service(db, auth).list_silences(
+        page=page, page_size=page_size, active=active, search=search
+    )
+    return _silence_page(result)
+
+
+@router.post(
+    "/silences",
+    response_model=AlertSilenceRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_silence(
+    payload: AlertSilenceCreate,
+    *,
+    auth: SilenceAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertSilenceRead:
+    silence = _service(db, auth).create_silence(payload)
+    db.commit()
+    db.refresh(silence)
+    return AlertSilenceRead.model_validate(silence)
+
+
+@router.get("/silences/{silence_id}", response_model=AlertSilenceRead)
+def get_silence(
+    silence_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertSilenceRead:
+    return AlertSilenceRead.model_validate(_service(db, auth).get_silence(silence_id))
+
+
+@router.patch(
+    "/silences/{silence_id}",
+    response_model=AlertSilenceRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_silence(
+    silence_id: str,
+    payload: AlertSilenceUpdate,
+    *,
+    auth: SilenceAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertSilenceRead:
+    silence = _service(db, auth).update_silence(silence_id, payload)
+    db.commit()
+    db.refresh(silence)
+    return AlertSilenceRead.model_validate(silence)
+
+
+@router.delete(
+    "/silences/{silence_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_silence(
+    silence_id: str,
+    *,
+    auth: SilenceAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    _service(db, auth).delete_silence(silence_id)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
