@@ -34,6 +34,9 @@ from app.schemas.alerts import (
     EscalationPolicyPage,
     EscalationPolicyRead,
     EscalationPolicyUpdate,
+    EscalationExecutionPage,
+    EscalationExecutionRead,
+    EscalationExecuteRequest,
     EvaluationDecisionRead,
     IncidentAssignRequest,
     IncidentCreate,
@@ -157,6 +160,18 @@ def _incident_page(page: object) -> IncidentPage:
 def _escalation_page(page: object) -> EscalationPolicyPage:
     return EscalationPolicyPage(
         items=[EscalationPolicyRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _escalation_execution_page(page: object) -> EscalationExecutionPage:
+    return EscalationExecutionPage(
+        items=[EscalationExecutionRead.model_validate(item) for item in page.items],
         total=page.total,
         page=page.page,
         page_size=page.page_size,
@@ -734,6 +749,47 @@ def delete_escalation_policy(
     service.delete_escalation_policy(policy_id)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/escalation-executions", response_model=EscalationExecutionPage)
+def list_escalation_executions(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    policy_id: str | None = Query(None),
+    alert_event_id: str | None = Query(None),
+    incident_id: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> EscalationExecutionPage:
+    service = _service(db, auth)
+    result = service.list_escalation_executions(
+        page=page,
+        page_size=page_size,
+        policy_id=policy_id,
+        alert_event_id=alert_event_id,
+        incident_id=incident_id,
+    )
+    return _escalation_execution_page(result)
+
+
+@router.post(
+    "/escalation-policies/{policy_id}/execute",
+    response_model=EscalationExecutionRead,
+    dependencies=[Depends(rate_limit_dependency(30, scope="alerting:mutate"))],
+)
+def execute_escalation_policy(
+    policy_id: str,
+    payload: EscalationExecuteRequest,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> EscalationExecutionRead:
+    service = _service(db, auth)
+    execution = service.execute_escalation_policy(policy_id, payload)
+    db.commit()
+    db.refresh(execution)
+    return EscalationExecutionRead.model_validate(execution)
 
 
 # ── On-Call Schedules ────────────────────────────────────────────────────────

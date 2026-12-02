@@ -930,6 +930,44 @@ class NotificationRoutingRulePage(BaseSchema):
     has_prev: bool
 
 
+class EscalationExecutionRead(BaseSchema):
+    id: str
+    org_id: str
+    policy_id: str
+    alert_event_id: str | None = None
+    incident_id: str | None = None
+    status: str
+    current_step: int
+    total_steps: int
+    cycle: int
+    last_executed_at: UTCDatetime | None = None
+    next_due_at: UTCDatetime | None = None
+    execution_log: list[dict[str, Any]] = Field(
+        default_factory=list, validation_alias=AliasChoices("execution_log", "execution_log_json")
+    )
+    error_message: str | None = None
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class EscalationExecutionPage(BaseSchema):
+    items: list[EscalationExecutionRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+class EscalationExecuteRequest(BaseSchema):
+    alert_event_id: str | None = Field(default=None, min_length=36, max_length=36)
+    incident_id: str | None = Field(default=None, min_length=36, max_length=36)
+    severity: AlertSeverity | None = None
+    labels: dict[str, Any] = Field(default_factory=dict)
+    message: str | None = Field(default=None, max_length=4000)
+
+
 # ---------------------------------------------------------------------------
 # SLO Definitions
 # ---------------------------------------------------------------------------
@@ -1039,6 +1077,9 @@ __all__ = [
     "EscalationStep",
     "EscalationTarget",
     "EscalationTargetType",
+    "EscalationExecutionRead",
+    "EscalationExecutionPage",
+    "EscalationExecuteRequest",
     "EvaluationDecisionRead",
     "IncidentAssignRequest",
     "IncidentCreate",

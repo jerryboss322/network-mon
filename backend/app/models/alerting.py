@@ -1269,6 +1269,66 @@ class NotificationRoutingRule(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDel
         }
 
 
+class EscalationExecution(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
+    """Tracks execution of an escalation policy for an alert/incident."""
+
+    __tablename__ = "escalation_executions"
+    __table_args__ = (
+        Index("ix_escalation_executions_org_status", "org_id", "status", "created_at"),
+        Index("ix_escalation_executions_alert", "org_id", "alert_event_id"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    policy_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("escalation_policies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    alert_event_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("alert_events.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    incident_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    current_step: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_steps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cycle: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    last_executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    execution_log_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @validates("execution_log_json")
+    def _validate_log(self, _key: str, value: Any) -> list[dict[str, Any]]:
+        items = _coerce_json_list(value)
+        return [dict(i) if isinstance(i, dict) else {"value": i} for i in items]
+
+    def append_log(self, entry: Mapping[str, Any]) -> None:
+        log = list(self.execution_log_json or [])
+        log.append(dict(entry))
+        self.execution_log_json = log
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "policy_id": self.policy_id,
+            "alert_event_id": self.alert_event_id,
+            "incident_id": self.incident_id,
+            "status": self.status,
+            "current_step": self.current_step,
+            "total_steps": self.total_steps,
+            "cycle": self.cycle,
+            "last_executed_at": self.last_executed_at.isoformat() if self.last_executed_at else None,
+            "next_due_at": self.next_due_at.isoformat() if self.next_due_at else None,
+            "execution_log_json": self.execution_log_json or [],
+            "error_message": self.error_message,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class SloDefinition(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
     """Service Level Objective definition with live SLI, error budget, and burn rate."""
 
@@ -1389,6 +1449,7 @@ __all__ = [
     "NotificationTemplate",
     "NotificationDeliveryDeadLetter",
     "NotificationRoutingRule",
+    "EscalationExecution",
     "SloDefinition",
     "VALID_RULE_TYPES",
     "VALID_OPERATORS",
