@@ -548,8 +548,43 @@ def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient
     assert replay.status_code == 200, replay.text
     assert replay.json()["total"] >= 1
 
+    route_rule = client.post(
+        "/api/v1/alerting/notification-routing-rules",
+        headers=headers,
+        json={
+            "name": f"Route {uuid4().hex[:6]}",
+            "enabled": True,
+            "priority": 10,
+            "severities": ["critical"],
+            "tag_match": {"team": "noc"},
+            "channel_ids": [ch_id],
+            "template_id": tpl_id,
+            "stop_processing": True,
+        },
+    )
+    assert route_rule.status_code == 201, route_rule.text
+    route_rule_id = route_rule.json()["id"]
+    listed_routes = client.get("/api/v1/alerting/notification-routing-rules", headers=headers)
+    assert listed_routes.status_code == 200
+    assert any(item["id"] == route_rule_id for item in listed_routes.json()["items"])
+
+    routed_dispatch = client.post(
+        "/api/v1/alerting/notifications/dispatch",
+        headers=headers,
+        json={
+            "severity": "critical",
+            "message": "Routed by rule",
+            "labels": {"team": "noc"},
+        },
+    )
+    assert routed_dispatch.status_code == 200, routed_dispatch.text
+    routed_body = routed_dispatch.json()
+    assert routed_body["total"] == 1
+    assert routed_body["deliveries"][0]["channel_id"] == ch_id
+
     # Cleanup
     for url in [
+        f"/api/v1/alerting/notification-routing-rules/{route_rule_id}",
         f"/api/v1/alerting/slos/{slo_id}",
         f"/api/v1/alerting/notification-templates/{tpl_id}",
         f"/api/v1/alerting/notification-channels/{fail_ch_id}",

@@ -874,6 +874,62 @@ class NotificationDispatchResponse(BaseSchema):
     failed: int
 
 
+class NotificationRoutingRuleCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    enabled: bool = True
+    priority: int = Field(default=100, ge=0, le=10000)
+    severities: list[AlertSeverity] = Field(default_factory=list)
+    tag_match: dict[str, Any] = Field(default_factory=dict)
+    channel_ids: list[str] = Field(default_factory=list, min_length=1, max_length=50)
+    template_id: str | None = Field(default=None, min_length=36, max_length=36)
+    stop_processing: bool = False
+
+
+class NotificationRoutingRuleUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    enabled: bool | None = None
+    priority: int | None = Field(default=None, ge=0, le=10000)
+    severities: list[AlertSeverity] | None = None
+    tag_match: dict[str, Any] | None = None
+    channel_ids: list[str] | None = Field(default=None, min_length=1, max_length=50)
+    template_id: str | None = Field(default=None, min_length=36, max_length=36)
+    stop_processing: bool | None = None
+
+
+class NotificationRoutingRuleRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    description: str | None = None
+    enabled: bool
+    priority: int
+    severities: list[str] = Field(
+        default_factory=list, validation_alias=AliasChoices("severities", "severities_json")
+    )
+    tag_match: dict[str, Any] = Field(
+        default_factory=dict, validation_alias=AliasChoices("tag_match", "tag_match_json")
+    )
+    channel_ids: list[str] = Field(
+        default_factory=list, validation_alias=AliasChoices("channel_ids", "channel_ids_json")
+    )
+    template_id: str | None = None
+    stop_processing: bool
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class NotificationRoutingRulePage(BaseSchema):
+    items: list[NotificationRoutingRuleRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 # ---------------------------------------------------------------------------
 # SLO Definitions
 # ---------------------------------------------------------------------------
@@ -1017,6 +1073,10 @@ __all__ = [
     "NotificationTemplatePage",
     "NotificationTemplateRead",
     "NotificationTemplateUpdate",
+    "NotificationRoutingRuleCreate",
+    "NotificationRoutingRulePage",
+    "NotificationRoutingRuleRead",
+    "NotificationRoutingRuleUpdate",
     "OnCallScheduleCreate",
     "OnCallSchedulePage",
     "OnCallScheduleRead",

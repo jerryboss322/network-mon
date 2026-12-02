@@ -711,6 +711,19 @@ class NotificationDeadLetterRepository(BaseRepository["NotificationDeliveryDeadL
         return list(self.session.execute(stmt).scalars().all())
 
 
+class NotificationRoutingRuleRepository(BaseRepository["NotificationRoutingRule"]):
+    """Repository for notification routing rules."""
+
+    _model_spec = ("app.models.alerting", "NotificationRoutingRule")
+    default_order_by = ("priority", "name")
+
+    def list_enabled(self, *, org_id: str | None = None) -> list[Any]:
+        filters: dict[str, Any] = {}
+        if self._has_column("enabled"):
+            filters["enabled"] = True
+        return self.list(filters=filters, order_by=["priority", "name"], org_id=org_id)
+
+
 class SloRepository(BaseRepository["SloDefinition"]):
     """Repository for Service Level Objective (:class:`SloDefinition`) tracking and error budgets."""
 
@@ -1216,6 +1229,7 @@ __all__ = [
     "NotificationDeliveryRepository",
     "NotificationTemplateRepository",
     "NotificationDeadLetterRepository",
+    "NotificationRoutingRuleRepository",
     "OnCallScheduleRepository",
     "PlaybookRepository",
     "ReportRepository",

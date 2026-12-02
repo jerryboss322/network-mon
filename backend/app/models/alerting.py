@@ -1201,6 +1201,74 @@ class NotificationDeliveryDeadLetter(Base, UUIDPrimaryKeyMixin, TimestampMixin, 
         }
 
 
+class NotificationRoutingRule(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Routes alert notifications to channels/templates based on severity and tags."""
+
+    __tablename__ = "notification_routing_rules"
+    __table_args__ = (
+        UniqueConstraint("org_id", "name", name="uq_notification_routing_rule_org_name"),
+        Index("ix_notification_routing_rules_org_enabled", "org_id", "enabled", "priority"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100, index=True)
+    severities_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    tag_match_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    channel_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    template_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notification_templates.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    stop_processing: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    @validates("severities_json")
+    def _validate_severities(self, _key: str, value: Any) -> list[str]:
+        return [str(v).strip().lower() for v in _coerce_json_list(value)]
+
+    @validates("tag_match_json")
+    def _validate_tag_match(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    @validates("channel_ids_json")
+    def _validate_channel_ids(self, _key: str, value: Any) -> list[str]:
+        return [str(v) for v in _coerce_json_list(value)]
+
+    def matches(self, *, severity: str | None = None, labels: Mapping[str, Any] | None = None) -> bool:
+        if not self.enabled:
+            return False
+        sev = (severity or "").strip().lower()
+        allowed = {str(s).lower() for s in (self.severities_json or [])}
+        if allowed and sev not in allowed:
+            return False
+        required = self.tag_match_json or {}
+        lbl = dict(labels or {})
+        for k, v in required.items():
+            if str(lbl.get(k)) != str(v):
+                return False
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "enabled": self.enabled,
+            "priority": self.priority,
+            "severities_json": self.severities_json or [],
+            "tag_match_json": self.tag_match_json or {},
+            "channel_ids_json": self.channel_ids_json or [],
+            "template_id": self.template_id,
+            "stop_processing": self.stop_processing,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class SloDefinition(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
     """Service Level Objective definition with live SLI, error budget, and burn rate."""
 
@@ -1320,6 +1388,7 @@ __all__ = [
     "NotificationDelivery",
     "NotificationTemplate",
     "NotificationDeliveryDeadLetter",
+    "NotificationRoutingRule",
     "SloDefinition",
     "VALID_RULE_TYPES",
     "VALID_OPERATORS",
