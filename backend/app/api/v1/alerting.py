@@ -30,6 +30,10 @@ from app.schemas.alerts import (
     AlertRuleUpdate,
     AlertStatsRead,
     AlertSuppressRequest,
+    EscalationPolicyCreate,
+    EscalationPolicyPage,
+    EscalationPolicyRead,
+    EscalationPolicyUpdate,
     EvaluationDecisionRead,
     IncidentAssignRequest,
     IncidentCreate,
@@ -43,6 +47,24 @@ from app.schemas.alerts import (
     MaintenanceWindowPage,
     MaintenanceWindowRead,
     MaintenanceWindowUpdate,
+    NotificationChannelCreate,
+    NotificationChannelPage,
+    NotificationChannelRead,
+    NotificationChannelTestResult,
+    NotificationChannelUpdate,
+    NotificationDeliveryPage,
+    NotificationDeliveryRead,
+    NotificationDispatchRequest,
+    OnCallScheduleCreate,
+    OnCallSchedulePage,
+    OnCallScheduleRead,
+    OnCallScheduleUpdate,
+    SloBurnRateReport,
+    SloDefinitionCreate,
+    SloDefinitionPage,
+    SloDefinitionRead,
+    SloDefinitionUpdate,
+    SloObservation,
 )
 
 router = APIRouter(prefix="/alerting", tags=["Alerting & Incidents"])
@@ -111,6 +133,77 @@ def _window_page(page: object) -> MaintenanceWindowPage:
 def _incident_page(page: object) -> IncidentPage:
     return IncidentPage(
         items=[IncidentRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _escalation_page(page: object) -> EscalationPolicyPage:
+    return EscalationPolicyPage(
+        items=[EscalationPolicyRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _oncall_page(page: object) -> OnCallSchedulePage:
+    return OnCallSchedulePage(
+        items=[OnCallScheduleRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _channel_page(page: object, service: AlertingService) -> NotificationChannelPage:
+    items = []
+    for item in page.items:
+        data = service._serialize_channel(item)
+        data.setdefault("id", item.id)
+        data.setdefault("org_id", item.org_id)
+        data.setdefault("name", item.name)
+        data.setdefault("channel_type", item.channel_type)
+        data.setdefault("enabled", item.enabled)
+        data.setdefault("created_at", item.created_at)
+        data.setdefault("updated_at", item.updated_at)
+        items.append(NotificationChannelRead.model_validate(data))
+    return NotificationChannelPage(
+        items=items,
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _delivery_page(page: object) -> NotificationDeliveryPage:
+    return NotificationDeliveryPage(
+        items=[NotificationDeliveryRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _slo_page(page: object) -> SloDefinitionPage:
+    return SloDefinitionPage(
+        items=[SloDefinitionRead.model_validate(item) for item in page.items],
         total=page.total,
         page=page.page,
         page_size=page.page_size,
@@ -509,3 +602,427 @@ def delete_maintenance_window(
 
 
 __all__ = ["router"]
+
+
+# ── Escalation Policies ──────────────────────────────────────────────────────
+
+
+@router.get("/escalation-policies", response_model=EscalationPolicyPage)
+def list_escalation_policies(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> EscalationPolicyPage:
+    service = _service(db, auth)
+    result = service.list_escalation_policies(page=page, page_size=page_size, search=search)
+    return _escalation_page(result)
+
+
+@router.post(
+    "/escalation-policies",
+    response_model=EscalationPolicyRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_escalation_policy(
+    payload: EscalationPolicyCreate,
+    *,
+    auth: CreateAuth,
+    db: Session = Depends(get_db_session),
+) -> EscalationPolicyRead:
+    service = _service(db, auth)
+    policy = service.create_escalation_policy(payload)
+    db.commit()
+    db.refresh(policy)
+    return EscalationPolicyRead.model_validate(policy)
+
+
+@router.get("/escalation-policies/{policy_id}", response_model=EscalationPolicyRead)
+def get_escalation_policy(
+    policy_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> EscalationPolicyRead:
+    service = _service(db, auth)
+    policy = service.get_escalation_policy(policy_id)
+    return EscalationPolicyRead.model_validate(policy)
+
+
+@router.patch(
+    "/escalation-policies/{policy_id}",
+    response_model=EscalationPolicyRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_escalation_policy(
+    policy_id: str,
+    payload: EscalationPolicyUpdate,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> EscalationPolicyRead:
+    service = _service(db, auth)
+    policy = service.update_escalation_policy(policy_id, payload)
+    db.commit()
+    db.refresh(policy)
+    return EscalationPolicyRead.model_validate(policy)
+
+
+@router.delete(
+    "/escalation-policies/{policy_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_escalation_policy(
+    policy_id: str,
+    *,
+    auth: DeleteAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    service = _service(db, auth)
+    service.delete_escalation_policy(policy_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ── On-Call Schedules ────────────────────────────────────────────────────────
+
+
+@router.get("/oncall-schedules", response_model=OnCallSchedulePage)
+def list_oncall_schedules(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> OnCallSchedulePage:
+    service = _service(db, auth)
+    result = service.list_oncall_schedules(page=page, page_size=page_size, search=search)
+    return _oncall_page(result)
+
+
+@router.post(
+    "/oncall-schedules",
+    response_model=OnCallScheduleRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_oncall_schedule(
+    payload: OnCallScheduleCreate,
+    *,
+    auth: CreateAuth,
+    db: Session = Depends(get_db_session),
+) -> OnCallScheduleRead:
+    service = _service(db, auth)
+    schedule = service.create_oncall_schedule(payload)
+    db.commit()
+    db.refresh(schedule)
+    return OnCallScheduleRead.model_validate(schedule)
+
+
+@router.get("/oncall-schedules/{schedule_id}", response_model=OnCallScheduleRead)
+def get_oncall_schedule(
+    schedule_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> OnCallScheduleRead:
+    service = _service(db, auth)
+    schedule = service.get_oncall_schedule(schedule_id)
+    return OnCallScheduleRead.model_validate(schedule)
+
+
+@router.patch(
+    "/oncall-schedules/{schedule_id}",
+    response_model=OnCallScheduleRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_oncall_schedule(
+    schedule_id: str,
+    payload: OnCallScheduleUpdate,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> OnCallScheduleRead:
+    service = _service(db, auth)
+    schedule = service.update_oncall_schedule(schedule_id, payload)
+    db.commit()
+    db.refresh(schedule)
+    return OnCallScheduleRead.model_validate(schedule)
+
+
+@router.delete(
+    "/oncall-schedules/{schedule_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_oncall_schedule(
+    schedule_id: str,
+    *,
+    auth: DeleteAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    service = _service(db, auth)
+    service.delete_oncall_schedule(schedule_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ── Notification Channels ────────────────────────────────────────────────────
+
+
+@router.get("/notification-channels", response_model=NotificationChannelPage)
+def list_notification_channels(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    enabled: bool | None = Query(None),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationChannelPage:
+    service = _service(db, auth)
+    result = service.list_notification_channels(
+        page=page, page_size=page_size, enabled=enabled, search=search
+    )
+    return _channel_page(result, service)
+
+
+@router.post(
+    "/notification-channels",
+    response_model=NotificationChannelRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_notification_channel(
+    payload: NotificationChannelCreate,
+    *,
+    auth: CreateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationChannelRead:
+    service = _service(db, auth)
+    channel = service.create_notification_channel(payload)
+    db.commit()
+    db.refresh(channel)
+    data = service._serialize_channel(channel)
+    return NotificationChannelRead.model_validate(data)
+
+
+@router.get("/notification-channels/{channel_id}", response_model=NotificationChannelRead)
+def get_notification_channel(
+    channel_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationChannelRead:
+    service = _service(db, auth)
+    channel = service.get_notification_channel(channel_id)
+    return NotificationChannelRead.model_validate(service._serialize_channel(channel))
+
+
+@router.patch(
+    "/notification-channels/{channel_id}",
+    response_model=NotificationChannelRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_notification_channel(
+    channel_id: str,
+    payload: NotificationChannelUpdate,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationChannelRead:
+    service = _service(db, auth)
+    channel = service.update_notification_channel(channel_id, payload)
+    db.commit()
+    db.refresh(channel)
+    return NotificationChannelRead.model_validate(service._serialize_channel(channel))
+
+
+@router.delete(
+    "/notification-channels/{channel_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_notification_channel(
+    channel_id: str,
+    *,
+    auth: DeleteAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    service = _service(db, auth)
+    service.delete_notification_channel(channel_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/notification-channels/{channel_id}/test",
+    response_model=NotificationChannelTestResult,
+    dependencies=[Depends(rate_limit_dependency(30, scope="alerting:mutate"))],
+)
+def test_notification_channel(
+    channel_id: str,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationChannelTestResult:
+    service = _service(db, auth)
+    result = service.test_notification_channel(channel_id)
+    db.commit()
+    return NotificationChannelTestResult.model_validate(result)
+
+
+@router.get("/notification-deliveries", response_model=NotificationDeliveryPage)
+def list_notification_deliveries(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    status: str | None = Query(None),
+    channel_id: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationDeliveryPage:
+    service = _service(db, auth)
+    result = service.list_notification_deliveries(
+        page=page, page_size=page_size, status=status, channel_id=channel_id
+    )
+    return _delivery_page(result)
+
+
+@router.post(
+    "/notifications/dispatch",
+    response_model=list[NotificationDeliveryRead],
+    dependencies=[Depends(rate_limit_dependency(30, scope="alerting:mutate"))],
+)
+def dispatch_notification(
+    payload: NotificationDispatchRequest,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> list[NotificationDeliveryRead]:
+    service = _service(db, auth)
+    deliveries = service.dispatch_notification(payload)
+    db.commit()
+    for d in deliveries:
+        db.refresh(d)
+    return [NotificationDeliveryRead.model_validate(d) for d in deliveries]
+
+
+# ── SLO Definitions ──────────────────────────────────────────────────────────
+
+
+@router.get("/slos", response_model=SloDefinitionPage)
+def list_slos(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> SloDefinitionPage:
+    service = _service(db, auth)
+    result = service.list_slos(page=page, page_size=page_size, search=search)
+    return _slo_page(result)
+
+
+@router.post(
+    "/slos",
+    response_model=SloDefinitionRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_slo(
+    payload: SloDefinitionCreate,
+    *,
+    auth: CreateAuth,
+    db: Session = Depends(get_db_session),
+) -> SloDefinitionRead:
+    service = _service(db, auth)
+    slo = service.create_slo(payload)
+    db.commit()
+    db.refresh(slo)
+    return SloDefinitionRead.model_validate(slo)
+
+
+@router.get("/slos/{slo_id}", response_model=SloDefinitionRead)
+def get_slo(
+    slo_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> SloDefinitionRead:
+    service = _service(db, auth)
+    slo = service.get_slo(slo_id)
+    return SloDefinitionRead.model_validate(slo)
+
+
+@router.patch(
+    "/slos/{slo_id}",
+    response_model=SloDefinitionRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_slo(
+    slo_id: str,
+    payload: SloDefinitionUpdate,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> SloDefinitionRead:
+    service = _service(db, auth)
+    slo = service.update_slo(slo_id, payload)
+    db.commit()
+    db.refresh(slo)
+    return SloDefinitionRead.model_validate(slo)
+
+
+@router.delete(
+    "/slos/{slo_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_slo(
+    slo_id: str,
+    *,
+    auth: DeleteAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    service = _service(db, auth)
+    service.delete_slo(slo_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/slos/{slo_id}/observe",
+    response_model=SloDefinitionRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def record_slo_observation(
+    slo_id: str,
+    payload: SloObservation,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> SloDefinitionRead:
+    service = _service(db, auth)
+    slo = service.record_slo_observation(slo_id, payload)
+    db.commit()
+    db.refresh(slo)
+    return SloDefinitionRead.model_validate(slo)
+
+
+@router.get("/slos/{slo_id}/burn-rate", response_model=SloBurnRateReport)
+def get_slo_burn_rate(
+    slo_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> SloBurnRateReport:
+    service = _service(db, auth)
+    report = service.slo_burn_rate_report(slo_id)
+    return SloBurnRateReport.model_validate(report)

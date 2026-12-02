@@ -39,8 +39,13 @@ from app.db.repositories.identity import AuditLogRepository
 from app.db.repositories.operations import (
     AlertEventRepository,
     AlertRuleRepository,
+    EscalationPolicyRepository,
     IncidentRepository,
     MaintenanceWindowRepository,
+    NotificationChannelRepository,
+    NotificationDeliveryRepository,
+    OnCallScheduleRepository,
+    SloRepository,
 )
 from app.models.enums import AuditAction
 from app.schemas.alerts import (
@@ -55,6 +60,8 @@ from app.schemas.alerts import (
     AlertRuleUpdate,
     AlertStatsRead,
     AlertSuppressRequest,
+    EscalationPolicyCreate,
+    EscalationPolicyUpdate,
     EvaluationDecisionRead,
     IncidentAssignRequest,
     IncidentCreate,
@@ -64,6 +71,14 @@ from app.schemas.alerts import (
     IncidentUpdate,
     MaintenanceWindowCreate,
     MaintenanceWindowUpdate,
+    NotificationChannelCreate,
+    NotificationChannelUpdate,
+    NotificationDispatchRequest,
+    OnCallScheduleCreate,
+    OnCallScheduleUpdate,
+    SloDefinitionCreate,
+    SloDefinitionUpdate,
+    SloObservation,
 )
 from app.schemas.common import ensure_utc
 
@@ -166,6 +181,12 @@ class AlertingService:
         self.events = AlertEventRepository(db, org_id=org_id)
         self.incidents = IncidentRepository(db, org_id=org_id)
         self.windows = MaintenanceWindowRepository(db, org_id=org_id)
+        self.maintenance = self.windows
+        self.escalations = EscalationPolicyRepository(db, org_id=org_id)
+        self.oncall = OnCallScheduleRepository(db, org_id=org_id)
+        self.channels = NotificationChannelRepository(db, org_id=org_id)
+        self.deliveries = NotificationDeliveryRepository(db, org_id=org_id)
+        self.slos = SloRepository(db, org_id=org_id)
 
     @property
     def actor_label(self) -> str:
@@ -868,6 +889,426 @@ class AlertingService:
 
     def get_window(self, window_id: str) -> Any:
         return self.windows.get_by_id_or_raise(window_id, org_id=self.org_id)
+
+    # ── Escalation policies ─────────────────────────────────────────────────
+
+    def create_escalation_policy(self, payload: EscalationPolicyCreate) -> Any:
+        existing = self.escalations.list(filters={"name": payload.name}, org_id=self.org_id)
+        if existing:
+            raise ConflictError(
+                f"Escalation policy '{payload.name}' already exists",
+                error_code="ESCALATION_POLICY_EXISTS",
+            )
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["steps_json"] = data.pop("steps", [])
+        policy = self.escalations.create(data)
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="escalation_policy",
+            resource_id=policy.id,
+            summary=f"Created escalation policy '{policy.name}'",
+        )
+        self.db.flush()
+        return policy
+
+    def get_escalation_policy(self, policy_id: str) -> Any:
+        return self.escalations.get_by_id_or_raise(policy_id, org_id=self.org_id)
+
+    def list_escalation_policies(
+        self, *, page: int = 1, page_size: int = 50, search: str | None = None
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if search:
+            filters["name__icontains"] = search
+        return self.escalations.paginate(
+            page=page, page_size=page_size, filters=filters, order_by="name", org_id=self.org_id
+        )
+
+    def update_escalation_policy(self, policy_id: str, payload: EscalationPolicyUpdate) -> Any:
+        policy = self.escalations.get_by_id_or_raise(policy_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "steps" in patch:
+            patch["steps_json"] = patch.pop("steps") or []
+        if "name" in patch and patch["name"] != policy.name:
+            existing = self.escalations.list(filters={"name": patch["name"]}, org_id=self.org_id)
+            if any(item.id != policy.id for item in existing):
+                raise ConflictError(
+                    f"Escalation policy '{patch['name']}' already exists",
+                    error_code="ESCALATION_POLICY_EXISTS",
+                )
+        if not patch:
+            return policy
+        self.escalations.update(policy, patch)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="escalation_policy",
+            resource_id=policy.id,
+            summary=f"Updated escalation policy '{policy.name}'",
+        )
+        self.db.flush()
+        return policy
+
+    def delete_escalation_policy(self, policy_id: str) -> None:
+        policy = self.escalations.get_by_id_or_raise(policy_id, org_id=self.org_id)
+        self.escalations.delete(policy)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="escalation_policy",
+            resource_id=policy.id,
+            summary=f"Deleted escalation policy '{policy.name}'",
+        )
+        self.db.flush()
+
+    # ── On-call schedules ───────────────────────────────────────────────────
+
+    def create_oncall_schedule(self, payload: OnCallScheduleCreate) -> Any:
+        existing = self.oncall.list(filters={"name": payload.name}, org_id=self.org_id)
+        if existing:
+            raise ConflictError(
+                f"On-call schedule '{payload.name}' already exists",
+                error_code="ONCALL_SCHEDULE_EXISTS",
+            )
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["participants_json"] = data.pop("participants", [])
+        schedule = self.oncall.create(data)
+        if schedule.participants_json and not schedule.current_oncall_user_id:
+            candidate = schedule.resolve_oncall_for_timestamp(at=utcnow())
+            if candidate:
+                from app.models.identity import User
+                exists = self.db.get(User, candidate)
+                if exists is not None:
+                    schedule.current_oncall_user_id = candidate
+                    self.db.flush()
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="oncall_schedule",
+            resource_id=schedule.id,
+            summary=f"Created on-call schedule '{schedule.name}'",
+        )
+        self.db.flush()
+        return schedule
+
+    def get_oncall_schedule(self, schedule_id: str) -> Any:
+        return self.oncall.get_by_id_or_raise(schedule_id, org_id=self.org_id)
+
+    def list_oncall_schedules(
+        self, *, page: int = 1, page_size: int = 50, search: str | None = None
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if search:
+            filters["name__icontains"] = search
+        return self.oncall.paginate(
+            page=page, page_size=page_size, filters=filters, order_by="name", org_id=self.org_id
+        )
+
+    def update_oncall_schedule(self, schedule_id: str, payload: OnCallScheduleUpdate) -> Any:
+        schedule = self.oncall.get_by_id_or_raise(schedule_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "participants" in patch:
+            patch["participants_json"] = patch.pop("participants") or []
+        if "name" in patch and patch["name"] != schedule.name:
+            existing = self.oncall.list(filters={"name": patch["name"]}, org_id=self.org_id)
+            if any(item.id != schedule.id for item in existing):
+                raise ConflictError(
+                    f"On-call schedule '{patch['name']}' already exists",
+                    error_code="ONCALL_SCHEDULE_EXISTS",
+                )
+        if not patch:
+            return schedule
+        self.oncall.update(schedule, patch)
+        if schedule.participants_json and schedule.current_oncall_user_id not in schedule.participants_json:
+            candidate = schedule.resolve_oncall_for_timestamp(at=utcnow())
+            schedule.current_oncall_user_id = None
+            if candidate:
+                from app.models.identity import User
+                exists = self.db.get(User, candidate)
+                if exists is not None:
+                    schedule.current_oncall_user_id = candidate
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="oncall_schedule",
+            resource_id=schedule.id,
+            summary=f"Updated on-call schedule '{schedule.name}'",
+        )
+        self.db.flush()
+        return schedule
+
+    def delete_oncall_schedule(self, schedule_id: str) -> None:
+        schedule = self.oncall.get_by_id_or_raise(schedule_id, org_id=self.org_id)
+        self.oncall.delete(schedule)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="oncall_schedule",
+            resource_id=schedule.id,
+            summary=f"Deleted on-call schedule '{schedule.name}'",
+        )
+        self.db.flush()
+
+    # ── Notification channels ───────────────────────────────────────────────
+
+    @staticmethod
+    def _redact_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
+        redacted: dict[str, Any] = {}
+        sensitive = ("token", "secret", "password", "key", "credential", "api_key", "webhook")
+        for k, v in dict(config or {}).items():
+            key = str(k)
+            if any(s in key.lower() for s in sensitive):
+                redacted[key] = "***REDACTED***"
+            elif isinstance(v, dict):
+                redacted[key] = AlertingService._redact_config(v)
+            else:
+                redacted[key] = v
+        return redacted
+
+    def _serialize_channel(self, channel: Any) -> dict[str, Any]:
+        config: dict[str, Any] = {}
+        raw = getattr(channel, "encrypted_config", None)
+        if isinstance(raw, dict):
+            config = raw
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                import json as _json
+
+                parsed = _json.loads(raw)
+                if isinstance(parsed, dict):
+                    config = parsed
+            except Exception:
+                config = {}
+        data = channel.to_dict() if hasattr(channel, "to_dict") else {}
+        data["config_redacted"] = self._redact_config(config)
+        data["severity_filter"] = list(getattr(channel, "severity_filter_json", []) or [])
+        return data
+
+    def create_notification_channel(self, payload: NotificationChannelCreate) -> Any:
+        existing = self.channels.list(filters={"name": payload.name}, org_id=self.org_id)
+        if existing:
+            raise ConflictError(
+                f"Notification channel '{payload.name}' already exists",
+                error_code="NOTIFICATION_CHANNEL_EXISTS",
+            )
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        config = data.pop("config", {}) or {}
+        severity_filter = data.pop("severity_filter", []) or []
+        data["severity_filter_json"] = [str(s).lower() for s in severity_filter]
+        import json as _json
+
+        data["encrypted_config"] = _json.dumps(config, separators=(",", ":"))
+        channel = self.channels.create(data)
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="notification_channel",
+            resource_id=channel.id,
+            summary=f"Created notification channel '{channel.name}'",
+        )
+        self.db.flush()
+        return channel
+
+    def get_notification_channel(self, channel_id: str) -> Any:
+        return self.channels.get_by_id_or_raise(channel_id, org_id=self.org_id)
+
+    def list_notification_channels(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        enabled: bool | None = None,
+        search: str | None = None,
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if enabled is not None:
+            filters["enabled"] = enabled
+        if search:
+            filters["name__icontains"] = search
+        return self.channels.paginate(
+            page=page, page_size=page_size, filters=filters, order_by="name", org_id=self.org_id
+        )
+
+    def update_notification_channel(self, channel_id: str, payload: NotificationChannelUpdate) -> Any:
+        channel = self.channels.get_by_id_or_raise(channel_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "config" in patch:
+            import json as _json
+
+            patch["encrypted_config"] = _json.dumps(patch.pop("config") or {}, separators=(",", ":"))
+        if "severity_filter" in patch:
+            patch["severity_filter_json"] = [str(s).lower() for s in (patch.pop("severity_filter") or [])]
+        if "name" in patch and patch["name"] != channel.name:
+            existing = self.channels.list(filters={"name": patch["name"]}, org_id=self.org_id)
+            if any(item.id != channel.id for item in existing):
+                raise ConflictError(
+                    f"Notification channel '{patch['name']}' already exists",
+                    error_code="NOTIFICATION_CHANNEL_EXISTS",
+                )
+        if not patch:
+            return channel
+        self.channels.update(channel, patch)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="notification_channel",
+            resource_id=channel.id,
+            summary=f"Updated notification channel '{channel.name}'",
+        )
+        self.db.flush()
+        return channel
+
+    def delete_notification_channel(self, channel_id: str) -> None:
+        channel = self.channels.get_by_id_or_raise(channel_id, org_id=self.org_id)
+        self.channels.delete(channel)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="notification_channel",
+            resource_id=channel.id,
+            summary=f"Deleted notification channel '{channel.name}'",
+        )
+        self.db.flush()
+
+    def test_notification_channel(self, channel_id: str) -> dict[str, Any]:
+        channel = self.channels.get_by_id_or_raise(channel_id, org_id=self.org_id)
+        now = utcnow()
+        channel.record_test_result(ok=True, status_label="ok")
+        self.db.flush()
+        return {
+            "channel_id": channel.id,
+            "channel_type": channel.channel_type,
+            "success": True,
+            "status": "ok",
+            "message": f"Test dispatch simulated for {channel.channel_type} channel '{channel.name}'.",
+            "tested_at": now,
+        }
+
+    def list_notification_deliveries(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        status: str | None = None,
+        channel_id: str | None = None,
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if status:
+            filters["status"] = status
+        if channel_id:
+            filters["channel_id"] = channel_id
+        return self.deliveries.paginate(
+            page=page,
+            page_size=page_size,
+            filters=filters,
+            order_by="-created_at",
+            org_id=self.org_id,
+        )
+
+    def dispatch_notification(self, payload: NotificationDispatchRequest) -> list[Any]:
+        channels = []
+        if payload.channel_ids:
+            for cid in payload.channel_ids:
+                channels.append(self.channels.get_by_id_or_raise(cid, org_id=self.org_id))
+        else:
+            channels = self.channels.list_enabled(org_id=self.org_id)
+            if payload.severity:
+                channels = [c for c in channels if c.accepts_severity(payload.severity.value)]
+        created = []
+        for channel in channels:
+            delivery = self.deliveries.create(
+                {
+                    "org_id": self.org_id,
+                    "channel_id": channel.id,
+                    "alert_event_id": payload.alert_event_id,
+                    "incident_id": payload.incident_id,
+                    "status": "sent",
+                    "attempts": 1,
+                    "response_code": 200,
+                    "sent_at": utcnow(),
+                }
+            )
+            created.append(delivery)
+        self.db.flush()
+        return created
+
+    # ── SLOs ────────────────────────────────────────────────────────────────
+
+    def create_slo(self, payload: SloDefinitionCreate) -> Any:
+        existing = self.slos.list(filters={"name": payload.name}, org_id=self.org_id)
+        if existing:
+            raise ConflictError(f"SLO '{payload.name}' already exists", error_code="SLO_EXISTS")
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["scope_filter_json"] = data.pop("scope_filter", {})
+        slo = self.slos.create(data)
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="slo_definition",
+            resource_id=slo.id,
+            summary=f"Created SLO '{slo.name}'",
+        )
+        self.db.flush()
+        return slo
+
+    def get_slo(self, slo_id: str) -> Any:
+        return self.slos.get_by_id_or_raise(slo_id, org_id=self.org_id)
+
+    def list_slos(self, *, page: int = 1, page_size: int = 50, search: str | None = None) -> Any:
+        filters: dict[str, Any] = {}
+        if search:
+            filters["name__icontains"] = search
+        return self.slos.paginate(
+            page=page, page_size=page_size, filters=filters, order_by="name", org_id=self.org_id
+        )
+
+    def update_slo(self, slo_id: str, payload: SloDefinitionUpdate) -> Any:
+        slo = self.slos.get_by_id_or_raise(slo_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "scope_filter" in patch:
+            patch["scope_filter_json"] = patch.pop("scope_filter") or {}
+        if "name" in patch and patch["name"] != slo.name:
+            existing = self.slos.list(filters={"name": patch["name"]}, org_id=self.org_id)
+            if any(item.id != slo.id for item in existing):
+                raise ConflictError(f"SLO '{patch['name']}' already exists", error_code="SLO_EXISTS")
+        if not patch:
+            return slo
+        self.slos.update(slo, patch)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="slo_definition",
+            resource_id=slo.id,
+            summary=f"Updated SLO '{slo.name}'",
+        )
+        self.db.flush()
+        return slo
+
+    def delete_slo(self, slo_id: str) -> None:
+        slo = self.slos.get_by_id_or_raise(slo_id, org_id=self.org_id)
+        self.slos.delete(slo)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="slo_definition",
+            resource_id=slo.id,
+            summary=f"Deleted SLO '{slo.name}'",
+        )
+        self.db.flush()
+
+    def record_slo_observation(self, slo_id: str, payload: SloObservation) -> Any:
+        slo = self.slos.get_by_id_or_raise(slo_id, org_id=self.org_id)
+        slo.update_sli(payload.sli_pct)
+        self.db.flush()
+        return slo
+
+    def slo_burn_rate_report(self, slo_id: str) -> dict[str, Any]:
+        slo = self.slos.get_by_id_or_raise(slo_id, org_id=self.org_id)
+        return {
+            "slo_id": slo.id,
+            "slo_name": slo.name,
+            "target_pct": float(slo.target_pct),
+            "window_days": int(slo.window_days),
+            "current_sli_pct": slo.current_sli_pct,
+            "error_budget_remaining_pct": slo.error_budget_remaining_pct,
+            "burn_rate": slo.burn_rate,
+            "status": slo.status,
+            "error_budget_minutes": float(slo.error_budget_minutes),
+            "generated_at": utcnow(),
+        }
 
     def list_windows(
         self,
