@@ -750,6 +750,54 @@ class NotificationChannelTestResult(BaseSchema):
     tested_at: UTCDatetime
 
 
+class NotificationTemplateCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    template_type: str = Field(default="alert", min_length=1, max_length=50)
+    subject_template: str = Field(default="NetPulse notification", min_length=1, max_length=255)
+    body_template: str = Field(default="{{message}}", min_length=1, max_length=8000)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class NotificationTemplateUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    template_type: str | None = Field(default=None, min_length=1, max_length=50)
+    subject_template: str | None = Field(default=None, min_length=1, max_length=255)
+    body_template: str | None = Field(default=None, min_length=1, max_length=8000)
+    metadata: dict[str, Any] | None = None
+    enabled: bool | None = None
+
+
+class NotificationTemplateRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    description: str | None = None
+    template_type: str
+    subject_template: str
+    body_template: str
+    metadata_json: dict[str, Any] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("metadata_json", "metadata"),
+        serialization_alias="metadata",
+    )
+    enabled: bool
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class NotificationTemplatePage(BaseSchema):
+    items: list[NotificationTemplateRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 class NotificationDeliveryRead(BaseSchema):
     id: str
     org_id: str
@@ -774,14 +822,56 @@ class NotificationDeliveryPage(BaseSchema):
     has_prev: bool
 
 
+class NotificationDeadLetterRead(BaseSchema):
+    id: str
+    org_id: str
+    delivery_id: str | None = None
+    channel_id: str | None = None
+    alert_event_id: str | None = None
+    incident_id: str | None = None
+    reason: str
+    error_message: str | None = None
+    payload_json: dict[str, Any] = Field(default_factory=dict)
+    replayed_at: UTCDatetime | None = None
+    created_at: UTCDatetime
+
+
+class NotificationDeadLetterPage(BaseSchema):
+    items: list[NotificationDeadLetterRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 class NotificationDispatchRequest(BaseSchema):
     channel_ids: list[str] = Field(default_factory=list, max_length=50)
     alert_event_id: str | None = None
     incident_id: str | None = None
     severity: AlertSeverity | None = None
+    template_id: str | None = Field(default=None, min_length=36, max_length=36)
     title: str = Field(default="NetPulse notification", min_length=1, max_length=255)
     message: str = Field(..., min_length=1, max_length=10_000)
     labels: dict[str, Any] = Field(default_factory=dict)
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class NotificationDispatchResult(BaseSchema):
+    delivery_id: str
+    channel_id: str
+    status: str
+    attempts: int
+    dead_letter_id: str | None = None
+    error: str | None = None
+
+
+class NotificationDispatchResponse(BaseSchema):
+    deliveries: list[NotificationDispatchResult]
+    total: int
+    sent: int
+    failed: int
 
 
 # ---------------------------------------------------------------------------
@@ -916,9 +1006,17 @@ __all__ = [
     "NotificationChannelTestResult",
     "NotificationChannelType",
     "NotificationChannelUpdate",
+    "NotificationDeadLetterPage",
+    "NotificationDeadLetterRead",
     "NotificationDeliveryPage",
     "NotificationDeliveryRead",
     "NotificationDispatchRequest",
+    "NotificationDispatchResponse",
+    "NotificationDispatchResult",
+    "NotificationTemplateCreate",
+    "NotificationTemplatePage",
+    "NotificationTemplateRead",
+    "NotificationTemplateUpdate",
     "OnCallScheduleCreate",
     "OnCallSchedulePage",
     "OnCallScheduleRead",

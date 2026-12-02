@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -1103,6 +1104,103 @@ class NotificationDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScop
 # ---------------------------------------------------------------------------
 
 
+class NotificationTemplate(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Reusable message template for alert and incident notifications."""
+
+    __tablename__ = "notification_templates"
+    __table_args__ = (
+        UniqueConstraint("org_id", "name", name="uq_notification_template_org_name"),
+        Index("ix_notification_templates_org_type", "org_id", "template_type"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    template_type: Mapped[str] = mapped_column(String(50), nullable=False, default="alert", index=True)
+    subject_template: Mapped[str] = mapped_column(String(255), nullable=False, default="NetPulse notification")
+    body_template: Mapped[str] = mapped_column(Text, nullable=False, default="{{message}}")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+
+    @validates("metadata_json")
+    def _validate_metadata(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    def render(self, context: Mapping[str, Any] | None = None) -> dict[str, str]:
+        ctx = dict(context or {})
+        def _r(text: str) -> str:
+            out = str(text or "")
+            for k, v in ctx.items():
+                out = out.replace("{{" + str(k) + "}}", str(v))
+            return out
+        return {"subject": _r(self.subject_template), "body": _r(self.body_template)}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "template_type": self.template_type,
+            "subject_template": self.subject_template,
+            "body_template": self.body_template,
+            "metadata_json": self.metadata_json or {},
+            "enabled": self.enabled,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class NotificationDeliveryDeadLetter(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
+    """Dead-letter record for notification deliveries that exhausted retries."""
+
+    __tablename__ = "notification_delivery_dead_letters"
+    __table_args__ = (
+        Index("ix_notification_dead_letters_org_created", "org_id", "created_at"),
+        Index("ix_notification_dead_letters_channel", "channel_id", "created_at"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    delivery_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notification_deliveries.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    channel_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notification_channels.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    alert_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    incident_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    replayed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @validates("payload_json")
+    def _validate_payload(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    def mark_replayed(self) -> None:
+        self.replayed_at = utcnow()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "delivery_id": self.delivery_id,
+            "channel_id": self.channel_id,
+            "alert_event_id": self.alert_event_id,
+            "incident_id": self.incident_id,
+            "reason": self.reason,
+            "error_message": self.error_message,
+            "payload_json": self.payload_json or {},
+            "replayed_at": self.replayed_at.isoformat() if self.replayed_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class SloDefinition(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
     """Service Level Objective definition with live SLI, error budget, and burn rate."""
 
@@ -1220,6 +1318,8 @@ __all__ = [
     "OnCallSchedule",
     "NotificationChannel",
     "NotificationDelivery",
+    "NotificationTemplate",
+    "NotificationDeliveryDeadLetter",
     "SloDefinition",
     "VALID_RULE_TYPES",
     "VALID_OPERATORS",

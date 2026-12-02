@@ -441,19 +441,38 @@ def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient
     assert test_ch.status_code == 200, test_ch.text
     assert test_ch.json()["success"] is True
 
+    template = client.post(
+        "/api/v1/alerting/notification-templates",
+        headers=headers,
+        json={
+            "name": f"Template {uuid4().hex[:6]}",
+            "template_type": "alert",
+            "subject_template": "Alert {{severity}}",
+            "body_template": "Hello {{name}} - {{message}}",
+            "metadata": {"owner": "noc"},
+            "enabled": True,
+        },
+    )
+    assert template.status_code == 201, template.text
+    tpl_id = template.json()["id"]
+
     dispatch = client.post(
         "/api/v1/alerting/notifications/dispatch",
         headers=headers,
         json={
             "channel_ids": [ch_id],
             "severity": "critical",
+            "template_id": tpl_id,
             "title": "Test dispatch",
             "message": "Integration dispatch message",
+            "context": {"name": "Ops"},
         },
     )
     assert dispatch.status_code == 200, dispatch.text
-    assert len(dispatch.json()) == 1
-    assert dispatch.json()[0]["channel_id"] == ch_id
+    body = dispatch.json()
+    assert body["total"] == 1
+    assert body["deliveries"][0]["channel_id"] == ch_id
+    assert body["deliveries"][0]["status"] == "sent"
 
     deliveries = client.get("/api/v1/alerting/notification-deliveries", headers=headers)
     assert deliveries.status_code == 200, deliveries.text
@@ -492,9 +511,48 @@ def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient
     assert report.json()["slo_id"] == slo_id
     assert report.json()["status"] in {"healthy", "at_risk", "breached", "no_data"}
 
+    fail_ch = client.post(
+        "/api/v1/alerting/notification-channels",
+        headers=headers,
+        json={
+            "name": f"FailWebhook {uuid4().hex[:6]}",
+            "channel_type": "webhook",
+            "config": {"url": "https://example.invalid/fail", "simulate_failure": True},
+            "severity_filter": ["critical"],
+            "enabled": True,
+        },
+    )
+    assert fail_ch.status_code == 201, fail_ch.text
+    fail_ch_id = fail_ch.json()["id"]
+
+    dispatch_fail = client.post(
+        "/api/v1/alerting/notifications/dispatch",
+        headers=headers,
+        json={
+            "channel_ids": [fail_ch_id],
+            "severity": "critical",
+            "message": "This should dead-letter",
+        },
+    )
+    assert dispatch_fail.status_code == 200, dispatch_fail.text
+    fail_body = dispatch_fail.json()
+    assert fail_body["failed"] == 1
+    dead_letter_id = fail_body["deliveries"][0]["dead_letter_id"]
+    assert dead_letter_id
+
+    dead_letters = client.get("/api/v1/alerting/notification-dead-letters?unreplayed_only=true", headers=headers)
+    assert dead_letters.status_code == 200, dead_letters.text
+    assert any(item["id"] == dead_letter_id for item in dead_letters.json()["items"])
+
+    replay = client.post(f"/api/v1/alerting/notification-dead-letters/{dead_letter_id}/replay", headers=headers)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["total"] >= 1
+
     # Cleanup
     for url in [
         f"/api/v1/alerting/slos/{slo_id}",
+        f"/api/v1/alerting/notification-templates/{tpl_id}",
+        f"/api/v1/alerting/notification-channels/{fail_ch_id}",
         f"/api/v1/alerting/notification-channels/{ch_id}",
         f"/api/v1/alerting/oncall-schedules/{oncall_id}",
         f"/api/v1/alerting/escalation-policies/{esc_id}",
