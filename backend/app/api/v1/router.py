@@ -44,6 +44,7 @@ from app.api.v1 import (
     devices,
     health,
     ipam,
+    reports,
     search,
     sites,
     telemetry,
@@ -160,6 +161,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "Reporting & Exports",
+        "description": (
+            "Deterministic CSV/JSON/HTML/Markdown rendering of operational datasets "
+            "through built-in templates, with job history and recurring schedules."
+        ),
+    },
+    {
         "name": "Search",
         "description": (
             "Cross-entity, tenant-scoped search across devices, subnets, alert "
@@ -205,6 +213,7 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("topology", "Topology & Discovery", topology.router),
     ("automation", "Automation & Governance", automation.router),
     ("timeseries", "Time Series & Operations", timeseries.router),
+    ("reports", "Reporting & Exports", reports.router),
     ("search", "Search", search.router),
     ("workspace", "Workspace", workspace.router),
 )
