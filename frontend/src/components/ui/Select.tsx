@@ -9,7 +9,7 @@ export interface SelectOption {
   disabled?: boolean;
 }
 
-export interface SelectProps extends HTMLAttributes<HTMLDivElement> {
+export interface SelectProps extends Omit<HTMLAttributes<HTMLDivElement>, "onChange"> {
   options: SelectOption[];
   value?: string;
   onChange?: (value: string) => void;
