@@ -496,6 +496,377 @@ class IncidentStatsRead(BaseSchema):
     mttr_minutes: float | None = None
 
 
+# ---------------------------------------------------------------------------
+# Escalation Policies
+# ---------------------------------------------------------------------------
+
+
+class EscalationTargetType(str, Enum):
+    USER = "user"
+    ON_CALL_SCHEDULE = "on_call_schedule"
+    NOTIFICATION_CHANNEL = "notification_channel"
+    WEBHOOK = "webhook"
+
+
+class EscalationTarget(BaseSchema):
+    target_type: EscalationTargetType
+    target_id: str = Field(..., min_length=1, max_length=128)
+    label: str | None = Field(default=None, max_length=200)
+
+
+class EscalationStep(BaseSchema):
+    step_order: int = Field(default=1, ge=1, le=20)
+    delay_minutes: int = Field(default=15, ge=0, le=1440)
+    targets: list[EscalationTarget] = Field(default_factory=list, max_length=20)
+    channel_ids: list[str] = Field(default_factory=list)
+    notify_user_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _normalize_legacy(self) -> Self:
+        if not self.targets:
+            targets: list[EscalationTarget] = []
+            for cid in self.channel_ids:
+                targets.append(
+                    EscalationTarget(
+                        target_type=EscalationTargetType.NOTIFICATION_CHANNEL,
+                        target_id=str(cid),
+                    )
+                )
+            for uid in self.notify_user_ids:
+                targets.append(
+                    EscalationTarget(
+                        target_type=EscalationTargetType.USER,
+                        target_id=str(uid),
+                    )
+                )
+            self.targets = targets
+        return self
+
+
+def _normalize_escalation_steps(steps: list[EscalationStep] | None) -> list[EscalationStep]:
+    normalized: list[EscalationStep] = []
+    for idx, step in enumerate(steps or [], start=1):
+        if step.step_order < 1 or (idx == 1 and step.step_order == 1 and len(steps or []) > 1):
+            # keep explicit order; fallback only when obviously missing/defaulted ambiguously
+            pass
+        data = step.model_dump(mode="python")
+        if data.get("step_order") in (None, 0):
+            data["step_order"] = idx
+        # if all steps were default 1, assign sequence
+        normalized.append(EscalationStep.model_validate(data))
+    if normalized and all(s.step_order == 1 for s in normalized) and len(normalized) > 1:
+        for i, s in enumerate(normalized, start=1):
+            s.step_order = i
+    orders = [s.step_order for s in normalized]
+    if len(orders) != len(set(orders)):
+        for i, s in enumerate(normalized, start=1):
+            s.step_order = i
+    return normalized
+
+
+class EscalationPolicyCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    repeat_count: int = Field(default=1, ge=0, le=20)
+    steps: list[EscalationStep] = Field(default_factory=list, min_length=1, max_length=20)
+    is_default: bool = False
+
+    @model_validator(mode="after")
+    def _validate_steps(self) -> Self:
+        normalized = _normalize_escalation_steps(self.steps)
+        object.__setattr__(self, "steps", normalized)
+        if not self.steps:
+            raise ValueError("At least one escalation step is required")
+        return self
+
+
+class EscalationPolicyUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    repeat_count: int | None = Field(default=None, ge=0, le=20)
+    steps: list[EscalationStep] | None = Field(default=None, min_length=1, max_length=20)
+    is_default: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_steps(self) -> Self:
+        if self.steps is not None:
+            object.__setattr__(self, "steps", _normalize_escalation_steps(self.steps))
+        return self
+
+
+class EscalationPolicyRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    description: str | None = None
+    repeat_count: int
+    steps: list[EscalationStep] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("steps", "steps_json"),
+    )
+    step_count: int = 0
+    is_default: bool
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+    @model_validator(mode="after")
+    def _normalize(self) -> Self:
+        normalized = _normalize_escalation_steps(self.steps)
+        object.__setattr__(self, "steps", normalized)
+        object.__setattr__(self, "step_count", len(normalized))
+        return self
+
+
+class EscalationPolicyPage(BaseSchema):
+    items: list[EscalationPolicyRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+# ---------------------------------------------------------------------------
+# On-Call Schedules
+# ---------------------------------------------------------------------------
+
+
+class RotationType(str, Enum):
+    DAILY = "daily"
+    WEEKLY = "weekly"
+    BIWEEKLY = "biweekly"
+    MONTHLY = "monthly"
+    CUSTOM = "custom"
+
+
+class OnCallScheduleCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    rotation_type: RotationType = RotationType.WEEKLY
+    participants: list[str] = Field(default_factory=list, min_length=1, max_length=100)
+    handoff_hour_utc: int = Field(default=9, ge=0, le=23)
+
+
+class OnCallScheduleUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    rotation_type: RotationType | None = None
+    participants: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    handoff_hour_utc: int | None = Field(default=None, ge=0, le=23)
+
+
+class OnCallScheduleRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    timezone: str
+    rotation_type: str
+    participants: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("participants", "participants_json"),
+    )
+    handoff_hour_utc: int
+    current_oncall_user_id: str | None = None
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class OnCallSchedulePage(BaseSchema):
+    items: list[OnCallScheduleRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+# ---------------------------------------------------------------------------
+# Notification Channels & Deliveries
+# ---------------------------------------------------------------------------
+
+
+class NotificationChannelType(str, Enum):
+    EMAIL = "email"
+    SLACK = "slack"
+    WEBHOOK = "webhook"
+    PAGERDUTY = "pagerduty"
+    TEAMS = "teams"
+    OPSGENIE = "opsgenie"
+    SMS = "sms"
+    DISCORD = "discord"
+
+
+class NotificationChannelCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    channel_type: NotificationChannelType
+    config: dict[str, Any] = Field(default_factory=dict)
+    severity_filter: list[AlertSeverity] = Field(default_factory=list)
+    enabled: bool = True
+
+
+class NotificationChannelUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    channel_type: NotificationChannelType | None = None
+    config: dict[str, Any] | None = None
+    severity_filter: list[AlertSeverity] | None = None
+    enabled: bool | None = None
+
+
+class NotificationChannelRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    channel_type: str
+    severity_filter: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("severity_filter", "severity_filter_json"),
+    )
+    enabled: bool
+    last_tested_at: UTCDatetime | None = None
+    last_status: str | None = None
+    config_redacted: dict[str, Any] = Field(default_factory=dict)
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class NotificationChannelPage(BaseSchema):
+    items: list[NotificationChannelRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+class NotificationChannelTestResult(BaseSchema):
+    channel_id: str
+    channel_type: str
+    success: bool
+    status: str
+    message: str
+    tested_at: UTCDatetime
+
+
+class NotificationDeliveryRead(BaseSchema):
+    id: str
+    org_id: str
+    channel_id: str
+    alert_event_id: str | None = None
+    incident_id: str | None = None
+    status: str
+    attempts: int
+    response_code: int | None = None
+    error_message: str | None = None
+    sent_at: UTCDatetime | None = None
+    created_at: UTCDatetime
+
+
+class NotificationDeliveryPage(BaseSchema):
+    items: list[NotificationDeliveryRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+class NotificationDispatchRequest(BaseSchema):
+    channel_ids: list[str] = Field(default_factory=list, max_length=50)
+    alert_event_id: str | None = None
+    incident_id: str | None = None
+    severity: AlertSeverity | None = None
+    title: str = Field(default="NetPulse notification", min_length=1, max_length=255)
+    message: str = Field(..., min_length=1, max_length=10_000)
+    labels: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# SLO Definitions
+# ---------------------------------------------------------------------------
+
+
+class SloTargetType(str, Enum):
+    AVAILABILITY = "availability"
+    LATENCY = "latency"
+    PACKET_LOSS = "packet_loss"
+    ERROR_RATIO = "error_ratio"
+    THROUGHPUT = "throughput"
+
+
+class SloDefinitionCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    target_type: SloTargetType = SloTargetType.AVAILABILITY
+    target_pct: float = Field(default=99.9, gt=0.0, le=100.0)
+    window_days: int = Field(default=30, ge=1, le=365)
+    scope_filter: dict[str, Any] = Field(default_factory=dict)
+    metric_query: str = Field(..., min_length=1, max_length=2000)
+
+
+class SloDefinitionUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    target_type: SloTargetType | None = None
+    target_pct: float | None = Field(default=None, gt=0.0, le=100.0)
+    window_days: int | None = Field(default=None, ge=1, le=365)
+    scope_filter: dict[str, Any] | None = None
+    metric_query: str | None = Field(default=None, min_length=1, max_length=2000)
+
+
+class SloDefinitionRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    description: str | None = None
+    target_type: str
+    target_pct: float
+    window_days: int
+    error_budget_minutes: float
+    scope_filter: dict[str, Any] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("scope_filter", "scope_filter_json"),
+    )
+    metric_query: str
+    current_sli_pct: float | None = None
+    error_budget_remaining_pct: float | None = None
+    burn_rate: float | None = None
+    status: str
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class SloDefinitionPage(BaseSchema):
+    items: list[SloDefinitionRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+class SloObservation(BaseSchema):
+    sli_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    observed_at: datetime | None = None
+
+
+class SloBurnRateReport(BaseSchema):
+    slo_id: str
+    slo_name: str
+    target_pct: float
+    window_days: int
+    current_sli_pct: float | None = None
+    error_budget_remaining_pct: float | None = None
+    burn_rate: float | None = None
+    status: str
+    error_budget_minutes: float
+    generated_at: UTCDatetime
+
+
 __all__ = [
     "AlertAcknowledgeRequest",
     "AlertEvaluationRequest",
@@ -515,6 +886,13 @@ __all__ = [
     "AlertStatsRead",
     "AlertStatus",
     "AlertSuppressRequest",
+    "EscalationPolicyCreate",
+    "EscalationPolicyPage",
+    "EscalationPolicyRead",
+    "EscalationPolicyUpdate",
+    "EscalationStep",
+    "EscalationTarget",
+    "EscalationTargetType",
     "EvaluationDecisionRead",
     "IncidentAssignRequest",
     "IncidentCreate",
@@ -532,4 +910,25 @@ __all__ = [
     "MaintenanceWindowPage",
     "MaintenanceWindowRead",
     "MaintenanceWindowUpdate",
+    "NotificationChannelCreate",
+    "NotificationChannelPage",
+    "NotificationChannelRead",
+    "NotificationChannelTestResult",
+    "NotificationChannelType",
+    "NotificationChannelUpdate",
+    "NotificationDeliveryPage",
+    "NotificationDeliveryRead",
+    "NotificationDispatchRequest",
+    "OnCallScheduleCreate",
+    "OnCallSchedulePage",
+    "OnCallScheduleRead",
+    "OnCallScheduleUpdate",
+    "RotationType",
+    "SloBurnRateReport",
+    "SloDefinitionCreate",
+    "SloDefinitionPage",
+    "SloDefinitionRead",
+    "SloDefinitionUpdate",
+    "SloObservation",
+    "SloTargetType",
 ]

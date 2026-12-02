@@ -596,6 +596,85 @@ class IncidentRepository(BaseRepository["Incident"]):
         return repo.create(data, flush=flush)
 
 
+class EscalationPolicyRepository(BaseRepository["EscalationPolicy"]):
+    """Repository for :class:`EscalationPolicy` routing definitions."""
+
+    _model_spec = ("app.models.alerting", "EscalationPolicy")
+    default_order_by = ("name",)
+
+    def list_default(self, *, org_id: str | None = None) -> list[Any]:
+        return self.list(filters={"is_default": True}, org_id=org_id)
+
+    def get_default(self, *, org_id: str | None = None) -> Any | None:
+        rows = self.list_default(org_id=org_id)
+        return rows[0] if rows else None
+
+
+class OnCallScheduleRepository(BaseRepository["OnCallSchedule"]):
+    """Repository for :class:`OnCallSchedule` rotations."""
+
+    _model_spec = ("app.models.alerting", "OnCallSchedule")
+    default_order_by = ("name",)
+
+    def list_active(self, *, org_id: str | None = None) -> list[Any]:
+        filters: dict[str, Any] = {}
+        for flag in ("is_active", "enabled", "is_enabled"):
+            if self._has_column(flag):
+                filters[flag] = True
+                break
+        return self.list(filters=filters, org_id=org_id)
+
+
+class NotificationChannelRepository(BaseRepository["NotificationChannel"]):
+    """Repository for outbound :class:`NotificationChannel` integrations."""
+
+    _model_spec = ("app.models.alerting", "NotificationChannel")
+    default_order_by = ("name",)
+
+    def list_enabled(self, *, org_id: str | None = None) -> list[Any]:
+        filters: dict[str, Any] = {}
+        for flag in ("enabled", "is_enabled", "is_active"):
+            if self._has_column(flag):
+                filters[flag] = True
+                break
+        return self.list(filters=filters, org_id=org_id)
+
+    def list_for_severity(self, severity: str, *, org_id: str | None = None) -> list[Any]:
+        channels = self.list_enabled(org_id=org_id)
+        out = []
+        for ch in channels:
+            accepts = getattr(ch, "accepts_severity", None)
+            if callable(accepts):
+                if accepts(severity):
+                    out.append(ch)
+            else:
+                out.append(ch)
+        return out
+
+
+class NotificationDeliveryRepository(BaseRepository["NotificationDelivery"]):
+    """Repository for :class:`NotificationDelivery` audit records."""
+
+    _model_spec = ("app.models.alerting", "NotificationDelivery")
+    default_order_by = ("-created_at",)
+
+    def list_for_alert(self, alert_event_id: str, *, org_id: str | None = None) -> list[Any]:
+        if not self._has_column("alert_event_id"):
+            return []
+        return self.list(filters={"alert_event_id": alert_event_id}, org_id=org_id)
+
+    def list_for_incident(self, incident_id: str, *, org_id: str | None = None) -> list[Any]:
+        if not self._has_column("incident_id"):
+            return []
+        return self.list(filters={"incident_id": incident_id}, org_id=org_id)
+
+    def list_recent(self, *, limit: int = 100, status: str | None = None, org_id: str | None = None) -> list[Any]:
+        filters: dict[str, Any] = {}
+        if status is not None and self._has_column("status"):
+            filters["status"] = status
+        return self.list(filters=filters, limit=limit, org_id=org_id)
+
+
 class SloRepository(BaseRepository["SloDefinition"]):
     """Repository for Service Level Objective (:class:`SloDefinition`) tracking and error budgets."""
 
@@ -1094,8 +1173,12 @@ __all__ = [
     "ComplianceRepository",
     "ConfigSnapshotRepository",
     "DiscoveryJobRepository",
+    "EscalationPolicyRepository",
     "IncidentRepository",
     "MaintenanceWindowRepository",
+    "NotificationChannelRepository",
+    "NotificationDeliveryRepository",
+    "OnCallScheduleRepository",
     "PlaybookRepository",
     "ReportRepository",
     "SloRepository",

@@ -350,3 +350,154 @@ def test_incident_workflow_api(api_client: TestClient) -> None:
     stats = client.get("/api/v1/alerting/incidents/stats", headers=headers)
     assert stats.status_code == 200, stats.text
     assert stats.json()["resolved_count"] >= 1
+
+
+def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient) -> None:
+    client = api_client
+    headers = _auth_headers(client)
+
+    # Escalation policy
+    esc = client.post(
+        "/api/v1/alerting/escalation-policies",
+        headers=headers,
+        json={
+            "name": f"Escalation {uuid4().hex[:6]}",
+            "description": "Integration escalation policy",
+            "repeat_count": 2,
+            "is_default": False,
+            "steps": [
+                {
+                    "step_order": 1,
+                    "delay_minutes": 5,
+                    "targets": [{"target_type": "user", "target_id": "admin", "label": "Admin"}],
+                }
+            ],
+        },
+    )
+    assert esc.status_code == 201, esc.text
+    esc_id = esc.json()["id"]
+    got_esc = client.get(f"/api/v1/alerting/escalation-policies/{esc_id}", headers=headers)
+    assert got_esc.status_code == 200, got_esc.text
+    listed_esc = client.get("/api/v1/alerting/escalation-policies", headers=headers)
+    assert listed_esc.status_code == 200, listed_esc.text
+    assert any(item["id"] == esc_id for item in listed_esc.json()["items"])
+    upd_esc = client.patch(
+        f"/api/v1/alerting/escalation-policies/{esc_id}",
+        headers=headers,
+        json={"repeat_count": 3},
+    )
+    assert upd_esc.status_code == 200, upd_esc.text
+    assert upd_esc.json()["repeat_count"] == 3
+
+    # On-call schedule
+    oncall = client.post(
+        "/api/v1/alerting/oncall-schedules",
+        headers=headers,
+        json={
+            "name": f"OnCall {uuid4().hex[:6]}",
+            "timezone": "UTC",
+            "rotation_type": "weekly",
+            "participants": ["user-a", "user-b"],
+            "handoff_hour_utc": 9,
+        },
+    )
+    assert oncall.status_code == 201, oncall.text
+    oncall_id = oncall.json()["id"]
+    got_oncall = client.get(f"/api/v1/alerting/oncall-schedules/{oncall_id}", headers=headers)
+    assert got_oncall.status_code == 200, got_oncall.text
+    assert got_oncall.json()["participants"] == ["user-a", "user-b"]
+    listed_oncall = client.get("/api/v1/alerting/oncall-schedules", headers=headers)
+    assert listed_oncall.status_code == 200
+    assert any(item["id"] == oncall_id for item in listed_oncall.json()["items"])
+    upd_oncall = client.patch(
+        f"/api/v1/alerting/oncall-schedules/{oncall_id}",
+        headers=headers,
+        json={"handoff_hour_utc": 10},
+    )
+    assert upd_oncall.status_code == 200, upd_oncall.text
+    assert upd_oncall.json()["handoff_hour_utc"] == 10
+
+    # Notification channel
+    ch = client.post(
+        "/api/v1/alerting/notification-channels",
+        headers=headers,
+        json={
+            "name": f"Webhook {uuid4().hex[:6]}",
+            "channel_type": "webhook",
+            "config": {"url": "https://example.invalid/hook", "token": "secret-token"},
+            "severity_filter": ["critical"],
+            "enabled": True,
+        },
+    )
+    assert ch.status_code == 201, ch.text
+    ch_id = ch.json()["id"]
+    assert ch.json()["config_redacted"]["token"] == "***REDACTED***"
+    got_ch = client.get(f"/api/v1/alerting/notification-channels/{ch_id}", headers=headers)
+    assert got_ch.status_code == 200, got_ch.text
+    listed_ch = client.get("/api/v1/alerting/notification-channels", headers=headers)
+    assert listed_ch.status_code == 200
+    assert any(item["id"] == ch_id for item in listed_ch.json()["items"])
+    test_ch = client.post(f"/api/v1/alerting/notification-channels/{ch_id}/test", headers=headers)
+    assert test_ch.status_code == 200, test_ch.text
+    assert test_ch.json()["success"] is True
+
+    dispatch = client.post(
+        "/api/v1/alerting/notifications/dispatch",
+        headers=headers,
+        json={
+            "channel_ids": [ch_id],
+            "severity": "critical",
+            "title": "Test dispatch",
+            "message": "Integration dispatch message",
+        },
+    )
+    assert dispatch.status_code == 200, dispatch.text
+    assert len(dispatch.json()) == 1
+    assert dispatch.json()[0]["channel_id"] == ch_id
+
+    deliveries = client.get("/api/v1/alerting/notification-deliveries", headers=headers)
+    assert deliveries.status_code == 200, deliveries.text
+    assert deliveries.json()["total"] >= 1
+
+    # SLO
+    slo = client.post(
+        "/api/v1/alerting/slos",
+        headers=headers,
+        json={
+            "name": f"SLO {uuid4().hex[:6]}",
+            "description": "Availability SLO",
+            "target_type": "availability",
+            "target_pct": 99.9,
+            "window_days": 30,
+            "scope_filter": {"site": "dc1"},
+            "metric_query": "availability_ratio",
+        },
+    )
+    assert slo.status_code == 201, slo.text
+    slo_id = slo.json()["id"]
+    got_slo = client.get(f"/api/v1/alerting/slos/{slo_id}", headers=headers)
+    assert got_slo.status_code == 200, got_slo.text
+    listed_slo = client.get("/api/v1/alerting/slos", headers=headers)
+    assert listed_slo.status_code == 200
+    assert any(item["id"] == slo_id for item in listed_slo.json()["items"])
+    observed = client.post(
+        f"/api/v1/alerting/slos/{slo_id}/observe",
+        headers=headers,
+        json={"sli_pct": 99.95},
+    )
+    assert observed.status_code == 200, observed.text
+    assert observed.json()["current_sli_pct"] == 99.95
+    report = client.get(f"/api/v1/alerting/slos/{slo_id}/burn-rate", headers=headers)
+    assert report.status_code == 200, report.text
+    assert report.json()["slo_id"] == slo_id
+    assert report.json()["status"] in {"healthy", "at_risk", "breached", "no_data"}
+
+    # Cleanup
+    for url in [
+        f"/api/v1/alerting/slos/{slo_id}",
+        f"/api/v1/alerting/notification-channels/{ch_id}",
+        f"/api/v1/alerting/oncall-schedules/{oncall_id}",
+        f"/api/v1/alerting/escalation-policies/{esc_id}",
+    ]:
+        resp = client.delete(url, headers=headers)
+        assert resp.status_code == 204, resp.text
