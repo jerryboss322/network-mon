@@ -39,6 +39,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     agents,
     alerting,
+    changes,
     auth,
     automation,
     devices,
@@ -161,6 +162,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "Change Management",
+        "description": (
+            "Risk-scoped change requests with approval gates, scheduling, "
+            "asset conflict detection, lifecycle transitions and stakeholder communications."
+        ),
+    },
+    {
         "name": "Reporting & Exports",
         "description": (
             "Deterministic CSV/JSON/HTML/Markdown rendering of operational datasets "
@@ -213,6 +221,7 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("topology", "Topology & Discovery", topology.router),
     ("automation", "Automation & Governance", automation.router),
     ("timeseries", "Time Series & Operations", timeseries.router),
+    ("changes", "Change Management", changes.router),
     ("reports", "Reporting & Exports", reports.router),
     ("search", "Search", search.router),
     ("workspace", "Workspace", workspace.router),
