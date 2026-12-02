@@ -45,6 +45,7 @@ from app.db.repositories.operations import (
     NotificationChannelRepository,
     NotificationDeadLetterRepository,
     NotificationDeliveryRepository,
+    NotificationRoutingRuleRepository,
     NotificationTemplateRepository,
     OnCallScheduleRepository,
     SloRepository,
@@ -76,6 +77,8 @@ from app.schemas.alerts import (
     NotificationChannelCreate,
     NotificationChannelUpdate,
     NotificationDispatchRequest,
+    NotificationRoutingRuleCreate,
+    NotificationRoutingRuleUpdate,
     NotificationTemplateCreate,
     NotificationTemplateUpdate,
     OnCallScheduleCreate,
@@ -192,6 +195,7 @@ class AlertingService:
         self.deliveries = NotificationDeliveryRepository(db, org_id=org_id)
         self.templates = NotificationTemplateRepository(db, org_id=org_id)
         self.dead_letters = NotificationDeadLetterRepository(db, org_id=org_id)
+        self.routing_rules = NotificationRoutingRuleRepository(db, org_id=org_id)
         self.slos = SloRepository(db, org_id=org_id)
 
     @property
@@ -1265,6 +1269,112 @@ class AlertingService:
         )
         self.db.flush()
 
+    # ── Routing rules ───────────────────────────────────────────────────────
+
+    def create_notification_routing_rule(self, payload: NotificationRoutingRuleCreate) -> Any:
+        existing = self.routing_rules.list(filters={"name": payload.name}, org_id=self.org_id)
+        if existing:
+            raise ConflictError(
+                f"Notification routing rule '{payload.name}' already exists",
+                error_code="NOTIFICATION_ROUTING_RULE_EXISTS",
+            )
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["severities_json"] = [str(s).lower() for s in (data.pop("severities", []) or [])]
+        data["tag_match_json"] = data.pop("tag_match", {}) or {}
+        data["channel_ids_json"] = data.pop("channel_ids", []) or []
+        rule = self.routing_rules.create(data)
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="notification_routing_rule",
+            resource_id=rule.id,
+            summary=f"Created notification routing rule '{rule.name}'",
+        )
+        self.db.flush()
+        return rule
+
+    def get_notification_routing_rule(self, rule_id: str) -> Any:
+        return self.routing_rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+
+    def list_notification_routing_rules(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        enabled: bool | None = None,
+        search: str | None = None,
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if enabled is not None:
+            filters["enabled"] = enabled
+        if search:
+            filters["name__icontains"] = search
+        return self.routing_rules.paginate(
+            page=page, page_size=page_size, filters=filters, order_by="priority", org_id=self.org_id
+        )
+
+    def update_notification_routing_rule(self, rule_id: str, payload: NotificationRoutingRuleUpdate) -> Any:
+        rule = self.routing_rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "severities" in patch:
+            patch["severities_json"] = [str(s).lower() for s in (patch.pop("severities") or [])]
+        if "tag_match" in patch:
+            patch["tag_match_json"] = patch.pop("tag_match") or {}
+        if "channel_ids" in patch:
+            patch["channel_ids_json"] = patch.pop("channel_ids") or []
+        if "name" in patch and patch["name"] != rule.name:
+            existing = self.routing_rules.list(filters={"name": patch["name"]}, org_id=self.org_id)
+            if any(item.id != rule.id for item in existing):
+                raise ConflictError(
+                    f"Notification routing rule '{patch['name']}' already exists",
+                    error_code="NOTIFICATION_ROUTING_RULE_EXISTS",
+                )
+        if not patch:
+            return rule
+        self.routing_rules.update(rule, patch)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="notification_routing_rule",
+            resource_id=rule.id,
+            summary=f"Updated notification routing rule '{rule.name}'",
+        )
+        self.db.flush()
+        return rule
+
+    def delete_notification_routing_rule(self, rule_id: str) -> None:
+        rule = self.routing_rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+        self.routing_rules.delete(rule)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="notification_routing_rule",
+            resource_id=rule.id,
+            summary=f"Deleted notification routing rule '{rule.name}'",
+        )
+        self.db.flush()
+
+    def resolve_notification_routing(
+        self,
+        *,
+        severity: str | None,
+        labels: Mapping[str, Any] | None,
+    ) -> tuple[list[str], str | None, list[str]]:
+        rules = self.routing_rules.list_enabled(org_id=self.org_id)
+        selected_channels: list[str] = []
+        selected_template: str | None = None
+        matched_rule_ids: list[str] = []
+        for rule in rules:
+            if not rule.matches(severity=severity, labels=labels):
+                continue
+            matched_rule_ids.append(rule.id)
+            for cid in list(getattr(rule, "channel_ids_json", []) or []):
+                if cid not in selected_channels:
+                    selected_channels.append(cid)
+            if getattr(rule, "template_id", None):
+                selected_template = rule.template_id
+            if bool(getattr(rule, "stop_processing", False)):
+                break
+        return selected_channels, selected_template, matched_rule_ids
+
     # ── Deliveries / dead letters / dispatch ────────────────────────────────
 
     def list_notification_deliveries(
@@ -1332,9 +1442,21 @@ class AlertingService:
         return {"dead_letter_id": dead.id, "replayed_at": dead.replayed_at, "results": results}
 
     def dispatch_notification(self, payload: NotificationDispatchRequest) -> list[dict[str, Any]]:
+        selected_channel_ids = list(payload.channel_ids or [])
+        selected_template_id = payload.template_id
+        matched_rule_ids: list[str] = []
+        if not selected_channel_ids:
+            routed_channels, routed_template_id, matched_rule_ids = self.resolve_notification_routing(
+                severity=payload.severity.value if payload.severity else None,
+                labels=dict(payload.labels or {}),
+            )
+            selected_channel_ids = routed_channels
+            if selected_template_id is None:
+                selected_template_id = routed_template_id
+
         template = None
-        if payload.template_id:
-            template = self.templates.get_by_id_or_raise(payload.template_id, org_id=self.org_id)
+        if selected_template_id:
+            template = self.templates.get_by_id_or_raise(selected_template_id, org_id=self.org_id)
             if not getattr(template, "enabled", True):
                 raise ValidationError("Notification template is disabled")
 
@@ -1355,8 +1477,8 @@ class AlertingService:
             rendered_message = rendered.get("body") or rendered_message
 
         channels = []
-        if payload.channel_ids:
-            for cid in payload.channel_ids:
+        if selected_channel_ids:
+            for cid in selected_channel_ids:
                 channels.append(self.channels.get_by_id_or_raise(cid, org_id=self.org_id))
         else:
             channels = self.channels.list_enabled(org_id=self.org_id)
@@ -1413,7 +1535,8 @@ class AlertingService:
                             "message": rendered_message,
                             "labels": dict(payload.labels or {}),
                             "context": dict(payload.context or {}),
-                            "template_id": payload.template_id,
+                            "template_id": selected_template_id,
+                            "matched_routing_rule_ids": matched_rule_ids,
                         },
                     }
                 )

@@ -59,6 +59,10 @@ from app.schemas.alerts import (
     NotificationDispatchRequest,
     NotificationDispatchResponse,
     NotificationDispatchResult,
+    NotificationRoutingRuleCreate,
+    NotificationRoutingRulePage,
+    NotificationRoutingRuleRead,
+    NotificationRoutingRuleUpdate,
     NotificationTemplateCreate,
     NotificationTemplatePage,
     NotificationTemplateRead,
@@ -224,6 +228,18 @@ def _template_page(page: object) -> NotificationTemplatePage:
 def _dead_letter_page(page: object) -> NotificationDeadLetterPage:
     return NotificationDeadLetterPage(
         items=[NotificationDeadLetterRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _routing_rule_page(page: object) -> NotificationRoutingRulePage:
+    return NotificationRoutingRulePage(
+        items=[NotificationRoutingRuleRead.model_validate(item) for item in page.items],
         total=page.total,
         page=page.page,
         page_size=page.page_size,
@@ -964,6 +980,90 @@ def replay_notification_dead_letter(
         sent=sum(1 for d in deliveries if d.status == "sent"),
         failed=sum(1 for d in deliveries if d.status != "sent"),
     )
+
+
+@router.get("/notification-routing-rules", response_model=NotificationRoutingRulePage)
+def list_notification_routing_rules(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    enabled: bool | None = Query(None),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationRoutingRulePage:
+    service = _service(db, auth)
+    result = service.list_notification_routing_rules(
+        page=page, page_size=page_size, enabled=enabled, search=search
+    )
+    return _routing_rule_page(result)
+
+
+@router.post(
+    "/notification-routing-rules",
+    response_model=NotificationRoutingRuleRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_notification_routing_rule(
+    payload: NotificationRoutingRuleCreate,
+    *,
+    auth: CreateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationRoutingRuleRead:
+    service = _service(db, auth)
+    rule = service.create_notification_routing_rule(payload)
+    db.commit()
+    db.refresh(rule)
+    return NotificationRoutingRuleRead.model_validate(rule)
+
+
+@router.get("/notification-routing-rules/{rule_id}", response_model=NotificationRoutingRuleRead)
+def get_notification_routing_rule(
+    rule_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationRoutingRuleRead:
+    service = _service(db, auth)
+    rule = service.get_notification_routing_rule(rule_id)
+    return NotificationRoutingRuleRead.model_validate(rule)
+
+
+@router.patch(
+    "/notification-routing-rules/{rule_id}",
+    response_model=NotificationRoutingRuleRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_notification_routing_rule(
+    rule_id: str,
+    payload: NotificationRoutingRuleUpdate,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationRoutingRuleRead:
+    service = _service(db, auth)
+    rule = service.update_notification_routing_rule(rule_id, payload)
+    db.commit()
+    db.refresh(rule)
+    return NotificationRoutingRuleRead.model_validate(rule)
+
+
+@router.delete(
+    "/notification-routing-rules/{rule_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_notification_routing_rule(
+    rule_id: str,
+    *,
+    auth: DeleteAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    service = _service(db, auth)
+    service.delete_notification_routing_rule(rule_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/notification-templates", response_model=NotificationTemplatePage)
