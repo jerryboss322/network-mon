@@ -52,9 +52,17 @@ from app.schemas.alerts import (
     NotificationChannelRead,
     NotificationChannelTestResult,
     NotificationChannelUpdate,
+    NotificationDeadLetterPage,
+    NotificationDeadLetterRead,
     NotificationDeliveryPage,
     NotificationDeliveryRead,
     NotificationDispatchRequest,
+    NotificationDispatchResponse,
+    NotificationDispatchResult,
+    NotificationTemplateCreate,
+    NotificationTemplatePage,
+    NotificationTemplateRead,
+    NotificationTemplateUpdate,
     OnCallScheduleCreate,
     OnCallSchedulePage,
     OnCallScheduleRead,
@@ -192,6 +200,30 @@ def _channel_page(page: object, service: AlertingService) -> NotificationChannel
 def _delivery_page(page: object) -> NotificationDeliveryPage:
     return NotificationDeliveryPage(
         items=[NotificationDeliveryRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _template_page(page: object) -> NotificationTemplatePage:
+    return NotificationTemplatePage(
+        items=[NotificationTemplateRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _dead_letter_page(page: object) -> NotificationDeadLetterPage:
+    return NotificationDeadLetterPage(
+        items=[NotificationDeadLetterRead.model_validate(item) for item in page.items],
         total=page.total,
         page=page.page,
         page_size=page.page_size,
@@ -894,9 +926,134 @@ def list_notification_deliveries(
     return _delivery_page(result)
 
 
+@router.get("/notification-dead-letters", response_model=NotificationDeadLetterPage)
+def list_notification_dead_letters(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    channel_id: str | None = Query(None),
+    unreplayed_only: bool = Query(False),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationDeadLetterPage:
+    service = _service(db, auth)
+    result = service.list_notification_dead_letters(
+        page=page, page_size=page_size, channel_id=channel_id, unreplayed_only=unreplayed_only
+    )
+    return _dead_letter_page(result)
+
+
+@router.post(
+    "/notification-dead-letters/{dead_letter_id}/replay",
+    response_model=NotificationDispatchResponse,
+    dependencies=[Depends(rate_limit_dependency(30, scope="alerting:mutate"))],
+)
+def replay_notification_dead_letter(
+    dead_letter_id: str,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationDispatchResponse:
+    service = _service(db, auth)
+    result = service.replay_notification_dead_letter(dead_letter_id)
+    db.commit()
+    deliveries = [NotificationDispatchResult.model_validate(item) for item in result["results"]]
+    return NotificationDispatchResponse(
+        deliveries=deliveries,
+        total=len(deliveries),
+        sent=sum(1 for d in deliveries if d.status == "sent"),
+        failed=sum(1 for d in deliveries if d.status != "sent"),
+    )
+
+
+@router.get("/notification-templates", response_model=NotificationTemplatePage)
+def list_notification_templates(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    template_type: str | None = Query(None),
+    enabled: bool | None = Query(None),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationTemplatePage:
+    service = _service(db, auth)
+    result = service.list_notification_templates(
+        page=page, page_size=page_size, template_type=template_type, enabled=enabled, search=search
+    )
+    return _template_page(result)
+
+
+@router.post(
+    "/notification-templates",
+    response_model=NotificationTemplateRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_notification_template(
+    payload: NotificationTemplateCreate,
+    *,
+    auth: CreateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationTemplateRead:
+    service = _service(db, auth)
+    template = service.create_notification_template(payload)
+    db.commit()
+    db.refresh(template)
+    return NotificationTemplateRead.model_validate(template)
+
+
+@router.get("/notification-templates/{template_id}", response_model=NotificationTemplateRead)
+def get_notification_template(
+    template_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationTemplateRead:
+    service = _service(db, auth)
+    template = service.get_notification_template(template_id)
+    return NotificationTemplateRead.model_validate(template)
+
+
+@router.patch(
+    "/notification-templates/{template_id}",
+    response_model=NotificationTemplateRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_notification_template(
+    template_id: str,
+    payload: NotificationTemplateUpdate,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> NotificationTemplateRead:
+    service = _service(db, auth)
+    template = service.update_notification_template(template_id, payload)
+    db.commit()
+    db.refresh(template)
+    return NotificationTemplateRead.model_validate(template)
+
+
+@router.delete(
+    "/notification-templates/{template_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_notification_template(
+    template_id: str,
+    *,
+    auth: DeleteAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    service = _service(db, auth)
+    service.delete_notification_template(template_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post(
     "/notifications/dispatch",
-    response_model=list[NotificationDeliveryRead],
+    response_model=NotificationDispatchResponse,
     dependencies=[Depends(rate_limit_dependency(30, scope="alerting:mutate"))],
 )
 def dispatch_notification(
@@ -904,13 +1061,17 @@ def dispatch_notification(
     *,
     auth: UpdateAuth,
     db: Session = Depends(get_db_session),
-) -> list[NotificationDeliveryRead]:
+) -> NotificationDispatchResponse:
     service = _service(db, auth)
-    deliveries = service.dispatch_notification(payload)
+    results = service.dispatch_notification(payload)
     db.commit()
-    for d in deliveries:
-        db.refresh(d)
-    return [NotificationDeliveryRead.model_validate(d) for d in deliveries]
+    deliveries = [NotificationDispatchResult.model_validate(item) for item in results]
+    return NotificationDispatchResponse(
+        deliveries=deliveries,
+        total=len(deliveries),
+        sent=sum(1 for d in deliveries if d.status == "sent"),
+        failed=sum(1 for d in deliveries if d.status != "sent"),
+    )
 
 
 # ── SLO Definitions ──────────────────────────────────────────────────────────

@@ -675,6 +675,42 @@ class NotificationDeliveryRepository(BaseRepository["NotificationDelivery"]):
         return self.list(filters=filters, limit=limit, org_id=org_id)
 
 
+class NotificationTemplateRepository(BaseRepository["NotificationTemplate"]):
+    """Repository for reusable notification templates."""
+
+    _model_spec = ("app.models.alerting", "NotificationTemplate")
+    default_order_by = ("name",)
+
+    def list_by_type(self, template_type: str, *, org_id: str | None = None) -> list[Any]:
+        if not self._has_column("template_type"):
+            return self.list(org_id=org_id)
+        return self.list(filters={"template_type": template_type}, org_id=org_id)
+
+    def list_enabled(self, *, org_id: str | None = None) -> list[Any]:
+        if self._has_column("enabled"):
+            return self.list(filters={"enabled": True}, org_id=org_id)
+        return self.list(org_id=org_id)
+
+
+class NotificationDeadLetterRepository(BaseRepository["NotificationDeliveryDeadLetter"]):
+    """Repository for notification dead-letter records."""
+
+    _model_spec = ("app.models.alerting", "NotificationDeliveryDeadLetter")
+    default_order_by = ("-created_at",)
+
+    def list_for_channel(self, channel_id: str, *, org_id: str | None = None) -> list[Any]:
+        if not self._has_column("channel_id"):
+            return []
+        return self.list(filters={"channel_id": channel_id}, org_id=org_id)
+
+    def list_unreplayed(self, *, limit: int = 100, org_id: str | None = None) -> list[Any]:
+        stmt = self._base_query(org_id=org_id)
+        if self._has_column("replayed_at"):
+            stmt = stmt.where(getattr(self.model, "replayed_at").is_(None))
+        stmt = stmt.order_by(*self._resolved_order_by()).limit(max(1, min(500, int(limit))))
+        return list(self.session.execute(stmt).scalars().all())
+
+
 class SloRepository(BaseRepository["SloDefinition"]):
     """Repository for Service Level Objective (:class:`SloDefinition`) tracking and error budgets."""
 
@@ -1178,6 +1214,8 @@ __all__ = [
     "MaintenanceWindowRepository",
     "NotificationChannelRepository",
     "NotificationDeliveryRepository",
+    "NotificationTemplateRepository",
+    "NotificationDeadLetterRepository",
     "OnCallScheduleRepository",
     "PlaybookRepository",
     "ReportRepository",

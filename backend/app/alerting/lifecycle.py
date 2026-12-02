@@ -43,7 +43,9 @@ from app.db.repositories.operations import (
     IncidentRepository,
     MaintenanceWindowRepository,
     NotificationChannelRepository,
+    NotificationDeadLetterRepository,
     NotificationDeliveryRepository,
+    NotificationTemplateRepository,
     OnCallScheduleRepository,
     SloRepository,
 )
@@ -74,6 +76,8 @@ from app.schemas.alerts import (
     NotificationChannelCreate,
     NotificationChannelUpdate,
     NotificationDispatchRequest,
+    NotificationTemplateCreate,
+    NotificationTemplateUpdate,
     OnCallScheduleCreate,
     OnCallScheduleUpdate,
     SloDefinitionCreate,
@@ -186,6 +190,8 @@ class AlertingService:
         self.oncall = OnCallScheduleRepository(db, org_id=org_id)
         self.channels = NotificationChannelRepository(db, org_id=org_id)
         self.deliveries = NotificationDeliveryRepository(db, org_id=org_id)
+        self.templates = NotificationTemplateRepository(db, org_id=org_id)
+        self.dead_letters = NotificationDeadLetterRepository(db, org_id=org_id)
         self.slos = SloRepository(db, org_id=org_id)
 
     @property
@@ -1179,6 +1185,88 @@ class AlertingService:
             "tested_at": now,
         }
 
+    # ── Notification templates ──────────────────────────────────────────────
+
+    def create_notification_template(self, payload: NotificationTemplateCreate) -> Any:
+        existing = self.templates.list(filters={"name": payload.name}, org_id=self.org_id)
+        if existing:
+            raise ConflictError(
+                f"Notification template '{payload.name}' already exists",
+                error_code="NOTIFICATION_TEMPLATE_EXISTS",
+            )
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["metadata_json"] = data.pop("metadata", {}) or {}
+        template = self.templates.create(data)
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="notification_template",
+            resource_id=template.id,
+            summary=f"Created notification template '{template.name}'",
+        )
+        self.db.flush()
+        return template
+
+    def get_notification_template(self, template_id: str) -> Any:
+        return self.templates.get_by_id_or_raise(template_id, org_id=self.org_id)
+
+    def list_notification_templates(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        template_type: str | None = None,
+        enabled: bool | None = None,
+        search: str | None = None,
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if template_type:
+            filters["template_type"] = template_type
+        if enabled is not None:
+            filters["enabled"] = enabled
+        if search:
+            filters["name__icontains"] = search
+        return self.templates.paginate(
+            page=page, page_size=page_size, filters=filters, order_by="name", org_id=self.org_id
+        )
+
+    def update_notification_template(self, template_id: str, payload: NotificationTemplateUpdate) -> Any:
+        template = self.templates.get_by_id_or_raise(template_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "metadata" in patch:
+            patch["metadata_json"] = patch.pop("metadata") or {}
+        if "name" in patch and patch["name"] != template.name:
+            existing = self.templates.list(filters={"name": patch["name"]}, org_id=self.org_id)
+            if any(item.id != template.id for item in existing):
+                raise ConflictError(
+                    f"Notification template '{patch['name']}' already exists",
+                    error_code="NOTIFICATION_TEMPLATE_EXISTS",
+                )
+        if not patch:
+            return template
+        self.templates.update(template, patch)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="notification_template",
+            resource_id=template.id,
+            summary=f"Updated notification template '{template.name}'",
+        )
+        self.db.flush()
+        return template
+
+    def delete_notification_template(self, template_id: str) -> None:
+        template = self.templates.get_by_id_or_raise(template_id, org_id=self.org_id)
+        self.templates.delete(template)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="notification_template",
+            resource_id=template.id,
+            summary=f"Deleted notification template '{template.name}'",
+        )
+        self.db.flush()
+
+    # ── Deliveries / dead letters / dispatch ────────────────────────────────
+
     def list_notification_deliveries(
         self,
         *,
@@ -1200,7 +1288,72 @@ class AlertingService:
             org_id=self.org_id,
         )
 
-    def dispatch_notification(self, payload: NotificationDispatchRequest) -> list[Any]:
+    def list_notification_dead_letters(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        channel_id: str | None = None,
+        unreplayed_only: bool = False,
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if channel_id:
+            filters["channel_id"] = channel_id
+        if unreplayed_only:
+            filters["replayed_at__is_null"] = True
+        return self.dead_letters.paginate(
+            page=page,
+            page_size=page_size,
+            filters=filters,
+            order_by="-created_at",
+            org_id=self.org_id,
+        )
+
+    def replay_notification_dead_letter(self, dead_letter_id: str) -> dict[str, Any]:
+        dead = self.dead_letters.get_by_id_or_raise(dead_letter_id, org_id=self.org_id)
+        if getattr(dead, "replayed_at", None) is not None:
+            raise ConflictError("Dead letter already replayed", error_code="DEAD_LETTER_REPLAYED")
+        channel_id = getattr(dead, "channel_id", None)
+        if not channel_id:
+            raise ValidationError("Dead letter has no channel_id to replay")
+        payload = dict(getattr(dead, "payload_json", {}) or {})
+        req = NotificationDispatchRequest(
+            channel_ids=[str(channel_id)],
+            alert_event_id=getattr(dead, "alert_event_id", None),
+            incident_id=getattr(dead, "incident_id", None),
+            title=str(payload.get("title") or "NetPulse replay"),
+            message=str(payload.get("message") or "Replayed notification"),
+            labels=dict(payload.get("labels") or {}),
+            context=dict(payload.get("context") or {}),
+        )
+        results = self.dispatch_notification(req)
+        dead.replayed_at = utcnow()
+        self.db.flush()
+        return {"dead_letter_id": dead.id, "replayed_at": dead.replayed_at, "results": results}
+
+    def dispatch_notification(self, payload: NotificationDispatchRequest) -> list[dict[str, Any]]:
+        template = None
+        if payload.template_id:
+            template = self.templates.get_by_id_or_raise(payload.template_id, org_id=self.org_id)
+            if not getattr(template, "enabled", True):
+                raise ValidationError("Notification template is disabled")
+
+        context = {
+            "title": payload.title,
+            "message": payload.message,
+            "severity": payload.severity.value if payload.severity else "",
+            "alert_event_id": payload.alert_event_id or "",
+            "incident_id": payload.incident_id or "",
+            **dict(payload.labels or {}),
+            **dict(payload.context or {}),
+        }
+        rendered_title = payload.title
+        rendered_message = payload.message
+        if template is not None:
+            rendered = template.render(context)
+            rendered_title = rendered.get("subject") or rendered_title
+            rendered_message = rendered.get("body") or rendered_message
+
         channels = []
         if payload.channel_ids:
             for cid in payload.channel_ids:
@@ -1209,23 +1362,74 @@ class AlertingService:
             channels = self.channels.list_enabled(org_id=self.org_id)
             if payload.severity:
                 channels = [c for c in channels if c.accepts_severity(payload.severity.value)]
-        created = []
+
+        results: list[dict[str, Any]] = []
         for channel in channels:
+            should_fail = False
+            cfg: dict[str, Any] = {}
+            raw_cfg = getattr(channel, "encrypted_config", None)
+            if isinstance(raw_cfg, dict):
+                cfg = raw_cfg
+            elif isinstance(raw_cfg, str) and raw_cfg.strip():
+                try:
+                    import json as _json
+
+                    parsed = _json.loads(raw_cfg)
+                    if isinstance(parsed, dict):
+                        cfg = parsed
+                except Exception:
+                    cfg = {}
+            should_fail = bool(cfg.get("simulate_failure"))
+
+            delivery_status = "failed" if should_fail else "sent"
             delivery = self.deliveries.create(
                 {
                     "org_id": self.org_id,
                     "channel_id": channel.id,
                     "alert_event_id": payload.alert_event_id,
                     "incident_id": payload.incident_id,
-                    "status": "sent",
+                    "status": delivery_status,
                     "attempts": 1,
-                    "response_code": 200,
-                    "sent_at": utcnow(),
+                    "response_code": 500 if should_fail else 200,
+                    "error_message": "Simulated channel failure" if should_fail else None,
+                    "sent_at": None if should_fail else utcnow(),
                 }
             )
-            created.append(delivery)
+            dead_letter_id = None
+            error = None
+            if should_fail:
+                error = "Simulated channel failure"
+                dead = self.dead_letters.create(
+                    {
+                        "org_id": self.org_id,
+                        "delivery_id": delivery.id,
+                        "channel_id": channel.id,
+                        "alert_event_id": payload.alert_event_id,
+                        "incident_id": payload.incident_id,
+                        "reason": "delivery_failed",
+                        "error_message": error,
+                        "payload_json": {
+                            "title": rendered_title,
+                            "message": rendered_message,
+                            "labels": dict(payload.labels or {}),
+                            "context": dict(payload.context or {}),
+                            "template_id": payload.template_id,
+                        },
+                    }
+                )
+                dead_letter_id = dead.id
+            results.append(
+                {
+                    "delivery_id": delivery.id,
+                    "channel_id": channel.id,
+                    "status": delivery_status,
+                    "attempts": 1,
+                    "dead_letter_id": dead_letter_id,
+                    "error": error,
+                }
+            )
         self.db.flush()
-        return created
+        return results
 
     # ── SLOs ────────────────────────────────────────────────────────────────
 
