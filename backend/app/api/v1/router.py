@@ -46,9 +46,11 @@ from app.api.v1 import (
     governance,
     health,
     ipam,
+    plugins,
     reports,
     search,
     sites,
+    sso,
     telemetry,
     timeseries,
     topology,
@@ -163,6 +165,20 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "Single Sign-On",
+        "description": (
+            "Provider-agnostic OIDC authorization with PKCE, state/nonce replay "
+            "protection, ID-token claim validation and role mapping."
+        ),
+    },
+    {
+        "name": "Plugin Runtime",
+        "description": (
+            "Manifest-validated plugin registry with isolated hook dispatch, "
+            "secret redaction and runtime health reporting."
+        ),
+    },
+    {
         "name": "Governance & Access Review",
         "description": (
             "Policy simulation with explicit grants and denials, access-review "
@@ -229,6 +245,8 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("topology", "Topology & Discovery", topology.router),
     ("automation", "Automation & Governance", automation.router),
     ("timeseries", "Time Series & Operations", timeseries.router),
+    ("sso", "Single Sign-On", sso.sso_router),
+    ("plugins", "Plugin Runtime", plugins.plugin_router),
     ("governance", "Governance & Access Review", governance.router),
     ("changes", "Change Management", changes.router),
     ("reports", "Reporting & Exports", reports.router),
