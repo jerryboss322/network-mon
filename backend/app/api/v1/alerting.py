@@ -18,6 +18,10 @@ from app.api.deps import (
 from app.core.security import Permission
 from app.schemas.alerts import (
     AlertAcknowledgeRequest,
+    AlertCorrelationRuleCreate,
+    AlertCorrelationRulePage,
+    AlertCorrelationRuleRead,
+    AlertCorrelationRuleUpdate,
     AlertEvaluationRequest,
     AlertEvaluationResponse,
     AlertEventPage,
@@ -172,6 +176,18 @@ def _escalation_page(page: object) -> EscalationPolicyPage:
 def _escalation_execution_page(page: object) -> EscalationExecutionPage:
     return EscalationExecutionPage(
         items=[EscalationExecutionRead.model_validate(item) for item in page.items],
+        total=page.total,
+        page=page.page,
+        page_size=page.page_size,
+        total_pages=page.total_pages,
+        has_next=page.has_next,
+        has_prev=page.has_prev,
+    )
+
+
+def _correlation_page(page: object) -> AlertCorrelationRulePage:
+    return AlertCorrelationRulePage(
+        items=[AlertCorrelationRuleRead.model_validate(item) for item in page.items],
         total=page.total,
         page=page.page,
         page_size=page.page_size,
@@ -790,6 +806,91 @@ def execute_escalation_policy(
     db.commit()
     db.refresh(execution)
     return EscalationExecutionRead.model_validate(execution)
+
+
+# ── Correlation Rules ────────────────────────────────────────────────────────
+
+
+@router.get("/correlation-rules", response_model=AlertCorrelationRulePage)
+def list_correlation_rules(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    enabled: bool | None = Query(None),
+    search: str | None = Query(None),
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertCorrelationRulePage:
+    service = _service(db, auth)
+    result = service.list_correlation_rules(page=page, page_size=page_size, enabled=enabled, search=search)
+    return _correlation_page(result)
+
+
+@router.post(
+    "/correlation-rules",
+    response_model=AlertCorrelationRuleRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def create_correlation_rule(
+    payload: AlertCorrelationRuleCreate,
+    *,
+    auth: CreateAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertCorrelationRuleRead:
+    service = _service(db, auth)
+    rule = service.create_correlation_rule(payload)
+    db.commit()
+    db.refresh(rule)
+    return AlertCorrelationRuleRead.model_validate(rule)
+
+
+@router.get("/correlation-rules/{rule_id}", response_model=AlertCorrelationRuleRead)
+def get_correlation_rule(
+    rule_id: str,
+    *,
+    auth: ReadAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertCorrelationRuleRead:
+    service = _service(db, auth)
+    rule = service.get_correlation_rule(rule_id)
+    return AlertCorrelationRuleRead.model_validate(rule)
+
+
+@router.patch(
+    "/correlation-rules/{rule_id}",
+    response_model=AlertCorrelationRuleRead,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def update_correlation_rule(
+    rule_id: str,
+    payload: AlertCorrelationRuleUpdate,
+    *,
+    auth: UpdateAuth,
+    db: Session = Depends(get_db_session),
+) -> AlertCorrelationRuleRead:
+    service = _service(db, auth)
+    rule = service.update_correlation_rule(rule_id, payload)
+    db.commit()
+    db.refresh(rule)
+    return AlertCorrelationRuleRead.model_validate(rule)
+
+
+@router.delete(
+    "/correlation-rules/{rule_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(rate_limit_dependency(60, scope="alerting:mutate"))],
+)
+def delete_correlation_rule(
+    rule_id: str,
+    *,
+    auth: DeleteAuth,
+    db: Session = Depends(get_db_session),
+) -> Response:
+    service = _service(db, auth)
+    service.delete_correlation_rule(rule_id)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ── On-Call Schedules ────────────────────────────────────────────────────────

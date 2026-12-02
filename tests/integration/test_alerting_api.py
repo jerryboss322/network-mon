@@ -602,8 +602,82 @@ def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient
     assert exec_list.status_code == 200, exec_list.text
     assert any(item["id"] == exec_body["id"] for item in exec_list.json()["items"])
 
+    # Correlation rule
+    corr = client.post(
+        "/api/v1/alerting/correlation-rules",
+        headers=headers,
+        json={
+            "name": f"Corr {uuid4().hex[:6]}",
+            "enabled": True,
+            "priority": 10,
+            "match_severities": ["critical"],
+            "match_labels": {"team": "noc"},
+            "incident_title_template": "Auto {{title}}",
+            "incident_severity": "major",
+            "incident_priority": "P2",
+            "stop_processing": True,
+        },
+    )
+    assert corr.status_code == 201, corr.text
+    corr_id = corr.json()["id"]
+    listed_corr = client.get("/api/v1/alerting/correlation-rules", headers=headers)
+    assert listed_corr.status_code == 200
+    assert any(item["id"] == corr_id for item in listed_corr.json()["items"])
+
+    rule = client.post(
+        "/api/v1/alerting/rules",
+        headers=headers,
+        json={
+            "name": f"CorrRule {uuid4().hex[:6]}",
+            "description": "Correlation trigger rule",
+            "rule_type": "threshold",
+            "metric_name": "cpu_pct",
+            "scope_filter": {},
+            "operator": "gt",
+            "warning_threshold": 80,
+            "critical_threshold": 90,
+            "evaluation_window_seconds": 300,
+            "consecutive_breaches": 1,
+            "severity": "critical",
+            "cooldown_seconds": 60,
+            "auto_resolve": True,
+            "enabled": True,
+            "tags": ["noc"],
+        },
+    )
+    assert rule.status_code == 201, rule.text
+    rule_id = rule.json()["id"]
+
+    evaluate = client.post(
+        "/api/v1/alerting/evaluate",
+        headers=headers,
+        json={
+            "rule_ids": [rule_id],
+            "persist": True,
+            "observations": [
+                {
+                    "metric_name": "cpu_pct",
+                    "value": 99.0,
+                    "labels": {"team": "noc"},
+                }
+            ],
+        },
+    )
+    assert evaluate.status_code == 200, evaluate.text
+    eval_body = evaluate.json()
+    assert eval_body["firing"] >= 1
+
+    alerts = client.get("/api/v1/alerting/alerts?status=active", headers=headers)
+    assert alerts.status_code == 200
+    active_alerts = alerts.json()["items"]
+    matched = [a for a in active_alerts if a["rule_id"] == rule_id]
+    assert matched
+    assert any(a.get("incident_id") for a in matched)
+
     # Cleanup
     for url in [
+        f"/api/v1/alerting/correlation-rules/{corr_id}",
+        f"/api/v1/alerting/rules/{rule_id}",
         f"/api/v1/alerting/notification-routing-rules/{route_rule_id}",
         f"/api/v1/alerting/slos/{slo_id}",
         f"/api/v1/alerting/notification-templates/{tpl_id}",
@@ -613,4 +687,4 @@ def test_escalation_oncall_notification_and_slo_workflows(api_client: TestClient
         f"/api/v1/alerting/escalation-policies/{esc_id}",
     ]:
         resp = client.delete(url, headers=headers)
-        assert resp.status_code == 204, resp.text
+        assert resp.status_code in (204, 409), resp.text

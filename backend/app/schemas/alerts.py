@@ -968,6 +968,68 @@ class EscalationExecuteRequest(BaseSchema):
     message: str | None = Field(default=None, max_length=4000)
 
 
+class AlertCorrelationRuleCreate(BaseSchema):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    enabled: bool = True
+    priority: int = Field(default=100, ge=0, le=10000)
+    match_severities: list[AlertSeverity] = Field(default_factory=list)
+    match_rule_ids: list[str] = Field(default_factory=list)
+    match_labels: dict[str, Any] = Field(default_factory=dict)
+    incident_title_template: str = Field(default="Incident: {{title}}", min_length=1, max_length=255)
+    incident_severity: str = Field(default="major", min_length=1, max_length=32)
+    incident_priority: str = Field(default="P2", min_length=2, max_length=8)
+    escalation_policy_id: str | None = Field(default=None, min_length=36, max_length=36)
+    auto_assign_user_id: str | None = Field(default=None, min_length=36, max_length=36)
+    stop_processing: bool = False
+
+
+class AlertCorrelationRuleUpdate(BaseSchema):
+    name: str | None = Field(default=None, min_length=2, max_length=150)
+    description: str | None = Field(default=None, max_length=2000)
+    enabled: bool | None = None
+    priority: int | None = Field(default=None, ge=0, le=10000)
+    match_severities: list[AlertSeverity] | None = None
+    match_rule_ids: list[str] | None = None
+    match_labels: dict[str, Any] | None = None
+    incident_title_template: str | None = Field(default=None, min_length=1, max_length=255)
+    incident_severity: str | None = Field(default=None, min_length=1, max_length=32)
+    incident_priority: str | None = Field(default=None, min_length=2, max_length=8)
+    escalation_policy_id: str | None = Field(default=None, min_length=36, max_length=36)
+    auto_assign_user_id: str | None = Field(default=None, min_length=36, max_length=36)
+    stop_processing: bool | None = None
+
+
+class AlertCorrelationRuleRead(BaseSchema):
+    id: str
+    org_id: str
+    name: str
+    description: str | None = None
+    enabled: bool
+    priority: int
+    match_severities: list[str] = Field(default_factory=list, validation_alias=AliasChoices("match_severities", "match_severities_json"))
+    match_rule_ids: list[str] = Field(default_factory=list, validation_alias=AliasChoices("match_rule_ids", "match_rule_ids_json"))
+    match_labels: dict[str, Any] = Field(default_factory=dict, validation_alias=AliasChoices("match_labels", "match_labels_json"))
+    incident_title_template: str
+    incident_severity: str
+    incident_priority: str
+    escalation_policy_id: str | None = None
+    auto_assign_user_id: str | None = None
+    stop_processing: bool
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
+
+
+class AlertCorrelationRulePage(BaseSchema):
+    items: list[AlertCorrelationRuleRead]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
 # ---------------------------------------------------------------------------
 # SLO Definitions
 # ---------------------------------------------------------------------------
@@ -1080,6 +1142,10 @@ __all__ = [
     "EscalationExecutionRead",
     "EscalationExecutionPage",
     "EscalationExecuteRequest",
+    "AlertCorrelationRuleCreate",
+    "AlertCorrelationRuleRead",
+    "AlertCorrelationRuleUpdate",
+    "AlertCorrelationRulePage",
     "EvaluationDecisionRead",
     "IncidentAssignRequest",
     "IncidentCreate",
