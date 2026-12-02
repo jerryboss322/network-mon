@@ -1,0 +1,920 @@
+"""Alert rule, alert event, and maintenance-window orchestration.
+
+The service translates API contracts into ORM writes, evaluates rules through
+the deterministic engine, persists firing/resolved events, applies maintenance
+suppression, and publishes domain events. HTTP handlers own transaction commits;
+service methods flush so generated identifiers and constraints are available.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
+from datetime import datetime
+from typing import Any
+from uuid import uuid4
+
+from sqlalchemy.orm import Session
+
+from app.alerting.evaluator import (
+    EvaluationDecision,
+    Observation,
+    RuleEvaluator,
+    RuleSpec,
+    build_alert_event_data,
+    evaluate_rule,
+    utcnow,
+)
+from app.alerting.runtime import get_rule_evaluator
+from app.core.events import (
+    alert_acknowledged_event,
+    alert_resolved_event,
+    alert_triggered_event,
+    get_event_bus,
+)
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.logging import get_logger
+from app.db.repositories.identity import AuditLogRepository
+from app.db.repositories.operations import (
+    AlertEventRepository,
+    AlertRuleRepository,
+    IncidentRepository,
+    MaintenanceWindowRepository,
+)
+from app.models.enums import AuditAction
+from app.schemas.alerts import (
+    AlertAcknowledgeRequest,
+    AlertEvaluationRequest,
+    AlertEvaluationResponse,
+    AlertResolveRequest,
+    AlertRuleCreate,
+    AlertRulePage,
+    AlertRuleRead,
+    AlertRuleTestRequest,
+    AlertRuleUpdate,
+    AlertStatsRead,
+    AlertSuppressRequest,
+    EvaluationDecisionRead,
+    IncidentAssignRequest,
+    IncidentCreate,
+    IncidentResolveRequest,
+    IncidentStatsRead,
+    IncidentTimelineEntryRead,
+    IncidentUpdate,
+    MaintenanceWindowCreate,
+    MaintenanceWindowUpdate,
+)
+from app.schemas.common import ensure_utc
+
+logger = get_logger("netpulse.alerting.lifecycle")
+
+
+def _publish_event(event: Any) -> None:
+    bus = get_event_bus()
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(bus.publish(event))
+    except RuntimeError:
+        bus.publish_sync(event)
+
+
+def _rule_payload(payload: AlertRuleCreate, org_id: str) -> dict[str, Any]:
+    data = payload.model_dump(mode="json")
+    data["org_id"] = org_id
+    data["scope_filter_json"] = data.pop("scope_filter", {})
+    data["tags_json"] = data.pop("tags", [])
+    return data
+
+
+def _rule_patch(payload: AlertRuleUpdate) -> dict[str, Any]:
+    data = payload.model_dump(mode="json", exclude_unset=True)
+    if "scope_filter" in data:
+        data["scope_filter_json"] = data.pop("scope_filter") or {}
+    if "tags" in data:
+        data["tags_json"] = data.pop("tags") or []
+    return data
+
+
+def _window_payload(payload: MaintenanceWindowCreate, *, actor_user_id: str | None) -> dict[str, Any]:
+    data = payload.model_dump(mode="json")
+    data["scope_device_ids_json"] = data.pop("scope_device_ids", [])
+    data["scope_site_ids_json"] = data.pop("scope_site_ids", [])
+    data["scope_tags_json"] = data.pop("scope_tags", [])
+    data["starts_at"] = ensure_utc(payload.starts_at)
+    data["ends_at"] = ensure_utc(payload.ends_at)
+    data["created_by_user_id"] = actor_user_id
+    return data
+
+
+def _window_patch(payload: MaintenanceWindowUpdate) -> dict[str, Any]:
+    data = payload.model_dump(mode="json", exclude_unset=True)
+    if "scope_device_ids" in data:
+        data["scope_device_ids_json"] = data.pop("scope_device_ids") or []
+    if "scope_site_ids" in data:
+        data["scope_site_ids_json"] = data.pop("scope_site_ids") or []
+    if "scope_tags" in data:
+        data["scope_tags_json"] = data.pop("scope_tags") or []
+    if "starts_at" in data:
+        data["starts_at"] = (
+            ensure_utc(payload.starts_at) if payload.starts_at is not None else None
+        )
+    if "ends_at" in data:
+        data["ends_at"] = (
+            ensure_utc(payload.ends_at) if payload.ends_at is not None else None
+        )
+    return data
+
+
+def _observation(payload: Any, *, fallback_metric: str | None = None) -> Observation:
+    metric_name = getattr(payload, "metric_name", None) or fallback_metric or ""
+    timestamp = getattr(payload, "timestamp", None) or utcnow()
+    return Observation(
+        metric_name=str(metric_name),
+        value=float(payload.value),
+        timestamp=timestamp,
+        device_id=getattr(payload, "device_id", None),
+        site_id=getattr(payload, "site_id", None),
+        tags=tuple(getattr(payload, "tags", ()) or ()),
+        labels=dict(getattr(payload, "labels", {}) or {}),
+        available=bool(getattr(payload, "available", True)),
+    )
+
+
+def _decision_read(decision: EvaluationDecision) -> EvaluationDecisionRead:
+    return EvaluationDecisionRead.model_validate(decision)
+
+
+class AlertingService:
+    """Rule CRUD, evaluation, alert lifecycle, and maintenance orchestration."""
+
+    def __init__(
+        self,
+        db: Session,
+        *,
+        org_id: str,
+        actor_user_id: str | None = None,
+        actor_email: str | None = None,
+        evaluator: RuleEvaluator | None = None,
+    ) -> None:
+        self.db = db
+        self.org_id = org_id
+        self.actor_user_id = actor_user_id
+        self.actor_email = actor_email
+        self.evaluator = evaluator or get_rule_evaluator()
+        self.rules = AlertRuleRepository(db, org_id=org_id)
+        self.events = AlertEventRepository(db, org_id=org_id)
+        self.incidents = IncidentRepository(db, org_id=org_id)
+        self.windows = MaintenanceWindowRepository(db, org_id=org_id)
+
+    @property
+    def actor_label(self) -> str:
+        return self.actor_email or self.actor_user_id or "system"
+
+    def _audit(
+        self,
+        *,
+        action: AuditAction | str,
+        resource_type: str,
+        resource_id: str,
+        summary: str,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        try:
+            AuditLogRepository(self.db, org_id=self.org_id).record(
+                action=action.value if isinstance(action, AuditAction) else str(action),
+                resource_type=resource_type,
+                resource_id=resource_id,
+                org_id=self.org_id,
+                actor_user_id=self.actor_user_id,
+                actor_email=self.actor_email,
+                summary=summary,
+                details=dict(details) if details else None,
+                flush=False,
+            )
+        except Exception:
+            logger.debug("Alerting audit entry skipped for %s", resource_id, exc_info=True)
+
+    # ── Rules ────────────────────────────────────────────────────────────────
+
+    def create_rule(self, payload: AlertRuleCreate) -> Any:
+        existing = self.rules.get_one_by(
+            filters={"name": payload.name}, org_id=self.org_id
+        )
+        if existing is not None:
+            raise ConflictError(
+                f"An alert rule named '{payload.name}' already exists",
+                error_code="ALERT_RULE_NAME_CONFLICT",
+            )
+        rule = self.rules.create(_rule_payload(payload, self.org_id))
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="alert_rule",
+            resource_id=rule.id,
+            summary=f"Created alert rule '{rule.name}'",
+        )
+        self.db.flush()
+        return rule
+
+    def update_rule(self, rule_id: str, payload: AlertRuleUpdate) -> Any:
+        rule = self.rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+        patch = _rule_patch(payload)
+        if not patch:
+            return rule
+        if "name" in patch and patch["name"] != rule.name:
+            duplicate = self.rules.get_one_by(
+                filters={"name": patch["name"]}, org_id=self.org_id
+            )
+            if duplicate is not None and duplicate.id != rule.id:
+                raise ConflictError(
+                    f"An alert rule named '{patch['name']}' already exists",
+                    error_code="ALERT_RULE_NAME_CONFLICT",
+                )
+        self.rules.update(rule, patch)
+        self.evaluator.forget_rule(rule.id)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="alert_rule",
+            resource_id=rule.id,
+            summary=f"Updated alert rule '{rule.name}'",
+            details={"fields": sorted(patch)},
+        )
+        self.db.flush()
+        return rule
+
+    def delete_rule(self, rule_id: str) -> None:
+        rule = self.rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+        self.rules.soft_delete(rule)
+        self.evaluator.forget_rule(rule.id)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="alert_rule",
+            resource_id=rule.id,
+            summary=f"Deleted alert rule '{rule.name}'",
+        )
+        self.db.flush()
+
+    def get_rule(self, rule_id: str) -> Any:
+        return self.rules.get_by_id_or_raise(rule_id, org_id=self.org_id)
+
+    def list_rules(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        enabled: bool | None = None,
+        severity: str | None = None,
+        rule_type: str | None = None,
+        metric_name: str | None = None,
+        search: str | None = None,
+        order_by: str = "-created_at",
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if enabled is not None:
+            filters["enabled"] = enabled
+        if severity:
+            filters["severity"] = severity
+        if rule_type:
+            filters["rule_type"] = rule_type
+        if metric_name:
+            filters["metric_name"] = metric_name
+        if search:
+            filters["name__icontains"] = search
+        return self.rules.paginate(
+            page=page,
+            page_size=page_size,
+            filters=filters,
+            order_by=order_by,
+            org_id=self.org_id,
+        )
+
+    def test_rule(self, rule_id: str, payload: AlertRuleTestRequest) -> EvaluationDecision:
+        rule = self.get_rule(rule_id)
+        spec = RuleSpec.from_orm(rule)
+        observation = _observation(payload, fallback_metric=rule.metric_name)
+        outcome = evaluate_rule(
+            spec,
+            observation,
+            history=payload.history,
+            context_metrics=payload.context_metrics,
+            now=payload.timestamp,
+        )
+        return outcome.decision
+
+    # ── Evaluation and alert persistence ─────────────────────────────────────
+
+    def evaluate(self, payload: AlertEvaluationRequest) -> AlertEvaluationResponse:
+        rules = self._rules_for_evaluation(payload.rule_ids)
+        if not rules:
+            return AlertEvaluationResponse(
+                evaluated=0,
+                firing=0,
+                recovered=0,
+                suppressed=0,
+                errors=0,
+                decisions=[],
+            )
+
+        rules_by_metric: dict[str, list[Any]] = {}
+        for rule in rules:
+            rules_by_metric.setdefault(str(rule.metric_name), []).append(rule)
+
+        context_by_device: dict[str | None, dict[str, float]] = {}
+        for observation in payload.observations:
+            bucket = context_by_device.setdefault(observation.device_id, {})
+            bucket[observation.metric_name] = float(observation.value)
+            bucket.update({str(k): float(v) for k, v in observation.context_metrics.items()})
+
+        decisions: list[EvaluationDecision] = []
+        firing = recovered = suppressed = errors = 0
+
+        for observation in payload.observations:
+            matched_rules = rules_by_metric.get(observation.metric_name, [])
+            for rule in matched_rules:
+                spec = RuleSpec.from_orm(rule)
+                obs = _observation(
+                    observation,
+                    fallback_metric=str(rule.metric_name),
+                )
+                context = dict(context_by_device.get(observation.device_id, {}))
+                context.update({str(k): float(v) for k, v in observation.context_metrics.items()})
+                decision = self.evaluator.evaluate(
+                    spec,
+                    obs,
+                    history=observation.history,
+                    context_metrics=context,
+                )
+
+                window = self.find_active_window(
+                    device_id=obs.device_id,
+                    site_id=obs.site_id,
+                    tags=obs.tags,
+                    at=decision.evaluated_at,
+                )
+                if window is not None and decision.status == "firing":
+                    decision = replace(
+                        decision,
+                        suppressed=True,
+                        should_notify=False,
+                        metadata={
+                            **dict(decision.metadata),
+                            "maintenance_window_id": window.id,
+                            "maintenance_window_name": window.name,
+                        },
+                    )
+
+                if decision.status == "firing":
+                    if decision.suppressed:
+                        suppressed += 1
+                        if payload.persist:
+                            self._persist_suppressed(decision, rule, obs, window)
+                    else:
+                        firing += 1
+                        if payload.persist:
+                            self._persist_firing(decision, rule, obs)
+                elif decision.status == "recovered":
+                    recovered += 1
+                    if payload.persist:
+                        self._persist_recovery(decision)
+                elif decision.status == "error":
+                    errors += 1
+                    logger.warning("Alert rule evaluation error: %s", decision.message)
+
+                decisions.append(decision)
+
+        if payload.persist:
+            self.db.flush()
+
+        return AlertEvaluationResponse(
+            evaluated=len(decisions),
+            firing=firing,
+            recovered=recovered,
+            suppressed=suppressed,
+            errors=errors,
+            decisions=[_decision_read(decision) for decision in decisions],
+        )
+
+    def _rules_for_evaluation(self, rule_ids: Sequence[str]) -> list[Any]:
+        if rule_ids:
+            rules = self.rules.get_many_by_ids(rule_ids, org_id=self.org_id)
+        else:
+            rules = self.rules.list_enabled(org_id=self.org_id)
+        return [rule for rule in rules if bool(getattr(rule, "enabled", False))]
+
+    def _persist_firing(self, decision: EvaluationDecision, rule: Any, observation: Observation) -> Any:
+        active = self.events.get_active_by_fingerprint(
+            decision.fingerprint, org_id=self.org_id
+        )
+        patch = {
+            "metric_value": observation.value,
+            "threshold_value": decision.threshold,
+            "severity": decision.severity,
+            "message": decision.message,
+            "labels_json": dict(decision.labels),
+        }
+        if active is not None:
+            self.events.update(active, patch)
+            self.db.flush()
+            return active
+
+        data = build_alert_event_data(decision, RuleSpec.from_orm(rule), observation)
+        event = self.events.create(data)
+        self.db.flush()
+        if decision.should_notify:
+            _publish_event(
+                alert_triggered_event(
+                    alert_id=event.id,
+                    rule_id=rule.id,
+                    rule_name=rule.name,
+                    severity=decision.severity,
+                    device_id=observation.device_id,
+                    metric_value=observation.value,
+                    message=decision.message,
+                    org_id=self.org_id,
+                )
+            )
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="alert_event",
+            resource_id=event.id,
+            summary=f"Alert fired: {decision.message}",
+            details={"rule_id": rule.id, "fingerprint": decision.fingerprint},
+        )
+        return event
+
+    def _persist_suppressed(
+        self,
+        decision: EvaluationDecision,
+        rule: Any,
+        observation: Observation,
+        window: Any,
+    ) -> Any:
+        existing = self.events.get_one_by(
+            filters={"fingerprint": decision.fingerprint, "status": "suppressed"},
+            org_id=self.org_id,
+        )
+        if existing is not None:
+            self.events.update(
+                existing,
+                {
+                    "metric_value": observation.value,
+                    "threshold_value": decision.threshold,
+                    "message": decision.message,
+                    "labels_json": dict(decision.labels),
+                },
+            )
+            return existing
+        data = build_alert_event_data(decision, RuleSpec.from_orm(rule), observation)
+        data["status"] = "suppressed"
+        data["suppressed_by_maintenance_id"] = window.id if window is not None else None
+        event = self.events.create(data)
+        self.db.flush()
+        self._audit(
+            action=AuditAction.ALERT_SILENCE,
+            resource_type="alert_event",
+            resource_id=event.id,
+            summary=f"Alert suppressed by maintenance window: {decision.message}",
+            details={
+                "rule_id": rule.id,
+                "maintenance_window_id": window.id if window is not None else None,
+            },
+        )
+        return event
+
+    def _persist_recovery(self, decision: EvaluationDecision) -> Any | None:
+        active = self.events.get_active_by_fingerprint(
+            decision.fingerprint, org_id=self.org_id
+        )
+        if active is None:
+            return None
+        self.events.resolve(active)
+        self.db.flush()
+        _publish_event(
+            alert_resolved_event(
+                alert_id=active.id,
+                resolved_by="auto-resolve",
+                auto_resolved=decision.should_auto_resolve,
+                org_id=self.org_id,
+            )
+        )
+        self._audit(
+            action=AuditAction.ALERT_RESOLVE,
+            resource_type="alert_event",
+            resource_id=active.id,
+            summary=f"Alert auto-resolved: {decision.message}",
+        )
+        return active
+
+    # ── Alert lifecycle ──────────────────────────────────────────────────────
+
+    def get_alert(self, alert_id: str) -> Any:
+        return self.events.get_by_id_or_raise(alert_id, org_id=self.org_id)
+
+    def list_alerts(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        status: str | None = None,
+        severity: str | None = None,
+        device_id: str | None = None,
+        rule_id: str | None = None,
+        incident_id: str | None = None,
+        search: str | None = None,
+        order_by: str = "-triggered_at",
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if status:
+            normalized = status.strip().lower()
+            if normalized == "active":
+                filters["status__in"] = ["firing", "acknowledged"]
+            else:
+                filters["status"] = normalized
+        if severity:
+            filters["severity"] = severity
+        if device_id:
+            filters["device_id"] = device_id
+        if rule_id:
+            filters["rule_id"] = rule_id
+        if incident_id:
+            filters["incident_id"] = incident_id
+        if search:
+            filters["title__icontains"] = search
+        return self.events.paginate(
+            page=page,
+            page_size=page_size,
+            filters=filters,
+            order_by=order_by,
+            org_id=self.org_id,
+        )
+
+    def acknowledge_alert(
+        self,
+        alert_id: str,
+        payload: AlertAcknowledgeRequest,
+    ) -> Any:
+        event = self.get_alert(alert_id)
+        if event.status == "resolved":
+            raise ConflictError(
+                "Resolved alerts cannot be acknowledged",
+                error_code="ALERT_ALREADY_RESOLVED",
+            )
+        if event.status != "acknowledged":
+            self.events.acknowledge(
+                alert_id,
+                actor_user_id=self.actor_user_id,
+                note=payload.comment,
+                org_id=self.org_id,
+            )
+            self.db.flush()
+            event = self.get_alert(alert_id)
+            _publish_event(
+                alert_acknowledged_event(
+                    alert_id=event.id,
+                    acknowledged_by=self.actor_label,
+                    comment=payload.comment,
+                    org_id=self.org_id,
+                )
+            )
+            self._record_incident_timeline(
+                event,
+                entry_type="comment",
+                message=f"Alert acknowledged by {self.actor_label}"
+                + (f": {payload.comment}" if payload.comment else ""),
+            )
+            self._audit(
+                action=AuditAction.ALERT_ACK,
+                resource_type="alert_event",
+                resource_id=event.id,
+                summary=f"Alert acknowledged by {self.actor_label}",
+            )
+        return event
+
+    def resolve_alert(self, alert_id: str, payload: AlertResolveRequest) -> Any:
+        event = self.get_alert(alert_id)
+        if event.status == "resolved":
+            return event
+        self.events.resolve(alert_id, org_id=self.org_id)
+        self.db.flush()
+        event = self.get_alert(alert_id)
+        _publish_event(
+            alert_resolved_event(
+                alert_id=event.id,
+                resolved_by=self.actor_label,
+                auto_resolved=payload.auto_resolved,
+                org_id=self.org_id,
+            )
+        )
+        self._record_incident_timeline(
+            event,
+            entry_type="comment",
+            message=f"Alert resolved by {self.actor_label}"
+            + (f": {payload.comment}" if payload.comment else ""),
+        )
+        self._audit(
+            action=AuditAction.ALERT_RESOLVE,
+            resource_type="alert_event",
+            resource_id=event.id,
+            summary=f"Alert resolved by {self.actor_label}",
+        )
+        return event
+
+    def suppress_alert(self, alert_id: str, payload: AlertSuppressRequest) -> Any:
+        event = self.get_alert(alert_id)
+        window = self.windows.get_by_id_or_raise(
+            payload.maintenance_window_id, org_id=self.org_id
+        )
+        if not window.is_in_effect:
+            raise ValidationError(
+                "Maintenance window is not currently in effect",
+                error_code="MAINTENANCE_WINDOW_NOT_ACTIVE",
+                details={"maintenance_window_id": window.id},
+            )
+        if event.status == "resolved":
+            raise ConflictError(
+                "Resolved alerts cannot be suppressed",
+                error_code="ALERT_ALREADY_RESOLVED",
+            )
+        self.events.update(
+            event,
+            {
+                "status": "suppressed",
+                "suppressed_by_maintenance_id": window.id,
+            },
+        )
+        self.db.flush()
+        self._record_incident_timeline(
+            event,
+            entry_type="comment",
+            message=f"Alert suppressed by maintenance window '{window.name}'"
+            + (f": {payload.reason}" if payload.reason else ""),
+        )
+        self._audit(
+            action=AuditAction.ALERT_SILENCE,
+            resource_type="alert_event",
+            resource_id=event.id,
+            summary=f"Alert suppressed via maintenance window '{window.name}'",
+            details={"maintenance_window_id": window.id},
+        )
+        return self.get_alert(alert_id)
+
+    def alert_stats(self) -> AlertStatsRead:
+        by_status: dict[str, int] = {}
+        for status in ("firing", "acknowledged", "suppressed", "resolved"):
+            by_status[status] = self.events.count(
+                filters={"status": status}, org_id=self.org_id
+            )
+        by_severity = self.events.severity_counts(active_only=False, org_id=self.org_id)
+        total = self.events.count(org_id=self.org_id)
+        return AlertStatsRead(
+            total=total,
+            active=by_status["firing"] + by_status["acknowledged"],
+            firing=by_status["firing"],
+            acknowledged=by_status["acknowledged"],
+            suppressed=by_status["suppressed"],
+            resolved=by_status["resolved"],
+            by_severity=by_severity,
+            by_status=by_status,
+        )
+
+    def _record_incident_timeline(self, event: Any, *, entry_type: str, message: str) -> None:
+        incident_id = getattr(event, "incident_id", None)
+        if not incident_id:
+            return
+        try:
+            self.incidents.add_timeline_entry(
+                incident_id,
+                entry_type=entry_type,
+                message=message,
+                actor_user_id=self.actor_user_id,
+                metadata={"alert_id": event.id},
+                org_id=self.org_id,
+                flush=False,
+            )
+        except Exception:
+            logger.debug("Incident timeline update skipped for %s", incident_id, exc_info=True)
+
+    # ── Incidents & timelines ───────────────────────────────────────────────
+
+    def create_incident(self, payload: IncidentCreate) -> Any:
+        data = payload.model_dump(mode="json")
+        data["org_id"] = self.org_id
+        data["incident_number"] = f"INC-{utcnow().year}-{uuid4().hex[:6]}"
+        data["affected_device_ids_json"] = data.pop("affected_device_ids", []) or []
+        data["tags_json"] = data.pop("tags", []) or []
+        data["started_at"] = utcnow()
+        incident = self.incidents.create(data)
+        self.db.flush()
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="incident",
+            resource_id=incident.id,
+            summary=f"Created incident '{incident.title}'",
+        )
+        return incident
+
+    def get_incident(self, incident_id: str) -> Any:
+        return self.incidents.get_by_id_or_raise(incident_id, org_id=self.org_id)
+
+    def list_incidents(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        status: str | None = None,
+        priority: str | None = None,
+        severity: str | None = None,
+        search: str | None = None,
+        order_by: str = "-created_at",
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if status:
+            filters["status"] = status
+        if priority:
+            filters["priority"] = priority
+        if severity:
+            filters["severity"] = severity
+        if search:
+            filters["title__icontains"] = search
+        return self.incidents.paginate(
+            page=page,
+            page_size=page_size,
+            filters=filters,
+            order_by=order_by,
+            org_id=self.org_id,
+        )
+
+    def update_incident(self, incident_id: str, payload: IncidentUpdate) -> Any:
+        incident = self.incidents.get_by_id_or_raise(incident_id, org_id=self.org_id)
+        patch = payload.model_dump(mode="json", exclude_unset=True)
+        if "affected_device_ids" in patch:
+            patch["affected_device_ids_json"] = patch.pop("affected_device_ids") or []
+        if "tags" in patch:
+            patch["tags_json"] = patch.pop("tags") or []
+        if not patch:
+            return incident
+        self.incidents.update(incident, patch)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="incident",
+            resource_id=incident.id,
+            summary=f"Updated incident '{incident.title}'",
+        )
+        self.db.flush()
+        return incident
+
+    def assign_incident(self, incident_id: str, payload: IncidentAssignRequest) -> Any:
+        incident = self.incidents.assign(
+            incident_id,
+            payload.user_id,
+            actor_user_id=self.actor_user_id,
+            org_id=self.org_id,
+        )
+        self.db.flush()
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="incident",
+            resource_id=incident.id,
+            summary=f"Assigned incident '{incident.title}' to {payload.user_id}",
+        )
+        return self.get_incident(incident_id)
+
+    def resolve_incident(self, incident_id: str, payload: IncidentResolveRequest) -> Any:
+        incident = self.incidents.get_by_id_or_raise(incident_id, org_id=self.org_id)
+        resolved = self.incidents.transition_status(
+            incident_id,
+            "resolved",
+            actor_user_id=self.actor_user_id,
+            summary=f"Resolved incident '{incident.title}'",
+            org_id=self.org_id,
+        )
+        if payload.postmortem_markdown is not None:
+            self.incidents.update(
+                resolved,
+                {"postmortem_markdown": payload.postmortem_markdown},
+            )
+        self.db.flush()
+        self._audit(
+            action=AuditAction.INCIDENT_RESOLVE,
+            resource_type="incident",
+            resource_id=incident.id,
+            summary=f"Resolved incident '{incident.title}'",
+        )
+        return self.get_incident(incident_id)
+
+    def get_incident_timeline(self, incident_id: str) -> list[Any]:
+        incident = self.incidents.get_by_id_or_raise(incident_id, org_id=self.org_id)
+        return self.incidents.list_timeline(incident_id, org_id=self.org_id)
+
+    def incident_stats(self) -> IncidentStatsRead:
+        summary = self.incidents.mttr_summary(org_id=self.org_id)
+        return IncidentStatsRead(
+            incident_count=int(summary.get("incident_count") or 0),
+            resolved_count=int(summary.get("resolved_count") or 0),
+            mtta_minutes=summary.get("mtta_minutes"),
+            mttr_minutes=summary.get("mttr_minutes"),
+        )
+
+    # ── Maintenance windows ──────────────────────────────────────────────────
+
+    def create_window(self, payload: MaintenanceWindowCreate) -> Any:
+        window = self.windows.create(
+            _window_payload(payload, actor_user_id=self.actor_user_id)
+        )
+        self._audit(
+            action=AuditAction.CREATE,
+            resource_type="maintenance_window",
+            resource_id=window.id,
+            summary=f"Created maintenance window '{window.name}'",
+        )
+        self.db.flush()
+        return window
+
+    def update_window(self, window_id: str, payload: MaintenanceWindowUpdate) -> Any:
+        window = self.windows.get_by_id_or_raise(window_id, org_id=self.org_id)
+        patch = _window_patch(payload)
+        if not patch:
+            return window
+        starts = patch.get("starts_at", window.starts_at)
+        ends = patch.get("ends_at", window.ends_at)
+        if starts is not None and ends is not None:
+            starts_utc = ensure_utc(starts)
+            ends_utc = ensure_utc(ends)
+            if ends_utc <= starts_utc:
+                raise ValidationError(
+                    "ends_at must be after starts_at",
+                    error_code="INVALID_MAINTENANCE_WINDOW",
+                )
+        self.windows.update(window, patch)
+        self._audit(
+            action=AuditAction.UPDATE,
+            resource_type="maintenance_window",
+            resource_id=window.id,
+            summary=f"Updated maintenance window '{window.name}'",
+        )
+        self.db.flush()
+        return window
+
+    def delete_window(self, window_id: str) -> None:
+        window = self.windows.get_by_id_or_raise(window_id, org_id=self.org_id)
+        self.windows.delete(window)
+        self._audit(
+            action=AuditAction.DELETE,
+            resource_type="maintenance_window",
+            resource_id=window.id,
+            summary=f"Deleted maintenance window '{window.name}'",
+        )
+        self.db.flush()
+
+    def get_window(self, window_id: str) -> Any:
+        return self.windows.get_by_id_or_raise(window_id, org_id=self.org_id)
+
+    def list_windows(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        active: bool | None = None,
+        search: str | None = None,
+        order_by: str = "starts_at",
+    ) -> Any:
+        filters: dict[str, Any] = {}
+        if active is not None:
+            filters["is_active"] = active
+        if search:
+            filters["name__icontains"] = search
+        return self.windows.paginate(
+            page=page,
+            page_size=page_size,
+            filters=filters,
+            order_by=order_by,
+            org_id=self.org_id,
+        )
+
+    def active_windows(self, *, at: datetime | None = None) -> list[Any]:
+        return self.windows.list_active(at=at, org_id=self.org_id)
+
+    def upcoming_windows(self, *, within_days: int = 14) -> list[Any]:
+        return self.windows.list_upcoming(within_days=within_days, org_id=self.org_id)
+
+    def find_active_window(
+        self,
+        *,
+        device_id: str | None = None,
+        site_id: str | None = None,
+        tags: Iterable[str] | None = None,
+        at: datetime | None = None,
+    ) -> Any | None:
+        for window in self.windows.list_active(at=at, org_id=self.org_id):
+            if not bool(getattr(window, "suppress_alerts", True)):
+                continue
+            if window.covers_target(
+                device_id=device_id,
+                site_id=site_id,
+                tags=list(tags or []),
+            ):
+                return window
+        return None
+
+
+__all__ = ["AlertingService"]
