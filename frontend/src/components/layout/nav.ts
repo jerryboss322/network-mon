@@ -2,6 +2,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   Activity,
   AlertTriangle,
+  BellOff,
   Boxes,
   Cable,
   FileBarChart2,
@@ -25,6 +26,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/topology", label: "Topology", icon: Waypoints, section: "Monitor" },
   { to: "/telemetry", label: "Telemetry", icon: Activity, section: "Monitor" },
   { to: "/alerting", label: "Alerting", icon: AlertTriangle, section: "Monitor" },
+  { to: "/alerting/silences", label: "Silences", icon: BellOff, section: "Monitor" },
   { to: "/automation", label: "Automation", icon: Boxes, section: "Manage" },
   { to: "/reports", label: "Reports", icon: FileBarChart2, section: "Manage" },
   { to: "/inventory", label: "Inventory", icon: Network, section: "Manage" },

@@ -7,6 +7,7 @@ import Dashboard from "@/pages/Dashboard";
 import Topology from "@/pages/Topology";
 import Telemetry from "@/pages/Telemetry";
 import Alerting from "@/pages/Alerting";
+import AlertSilences from "@/pages/AlertSilences";
 import Automation from "@/pages/Automation";
 import Reports from "@/pages/Reports";
 import Inventory from "@/pages/Inventory";
@@ -35,6 +36,7 @@ export default function App() {
         <Route path="/topology" element={<Topology />} />
         <Route path="/telemetry" element={<Telemetry />} />
         <Route path="/alerting" element={<Alerting />} />
+        <Route path="/alerting/silences" element={<AlertSilences />} />
         <Route path="/automation" element={<Automation />} />
         <Route path="/reports" element={<Reports />} />
         <Route path="/inventory" element={<Inventory />} />
