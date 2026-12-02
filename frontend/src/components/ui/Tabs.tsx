@@ -1,4 +1,4 @@
-import type { HTMLAttributes, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useState } from "react";
 import { cn } from "@/lib/cn";
 

@@ -3,7 +3,7 @@ import {
   Area,
   AreaChart,
   Bar,
-  BarChart,
+  BarChart as RechartsBarChart,
   CartesianGrid,
   Cell,
   Line,
@@ -237,6 +237,7 @@ export function MultiLineChart({
               fontSize: 12,
             }}
             labelStyle={{ color: "rgb(var(--np-muted))" }}
+            formatter={(value) => `${String(value)}${unit}`}
           />
           {series.map((s, i) => (
             <Line key={s.key} type="monotone" dataKey={s.key} stroke={colors[i % colors.length]} strokeWidth={2} />
@@ -272,13 +273,16 @@ export function BarChart({
   return (
     <div style={{ height }} className="w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={sorted} margin={{ top: 8, right: 8, left: 96, bottom: 0 }}>
+        <RechartsBarChart data={sorted} margin={{ top: 8, right: 8, left: 96, bottom: 0 }}>
           <CartesianGrid stroke="rgb(var(--np-line))" strokeDasharray="2 4" horizontal={false} />
           <YAxis dataKey={labelKey} tick={{ fill: "rgb(var(--np-text))", fontSize: 11 }} width={96} />
           <XAxis tick={{ fill: "rgb(var(--np-muted))", fontSize: 11 }} stroke="rgb(var(--np-line))" />
-          <Tooltip labelStyle={{ color: "rgb(var(--np-muted))" }} />
+          <Tooltip
+            labelStyle={{ color: "rgb(var(--np-muted))" }}
+            formatter={(value) => `${String(value)}${unit}`}
+          />
           <Bar dataKey={valueKey} fill="rgb(var(--np-accent))" radius={[4, 4, 0, 0]} isAnimationActive={false} />
-        </BarChart>
+        </RechartsBarChart>
       </ResponsiveContainer>
     </div>
   );
@@ -327,7 +331,7 @@ export function DonutChart({
             stroke="rgb(var(--np-bg))"
             strokeWidth={2}
           >
-            {data.map((entry, index) => (
+            {data.map((_, index) => (
               <Cell key={`cell-${index}`} fill={colors[index % colors.length]} />
             ))}
           </Pie>

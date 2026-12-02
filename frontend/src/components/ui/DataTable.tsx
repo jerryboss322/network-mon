@@ -1,8 +1,8 @@
-import type { HTMLAttributes, ReactNode } from "react";
-import { useCallback, useMemo, useState } from "react";
+import type { ReactNode } from "react";
+import { useMemo, useState } from "react";
 import { cn } from "@/lib/cn";
 
-export interface Column<T> {
+export interface Column {
   key: string;
   label: string;
   sortable?: boolean;
@@ -10,7 +10,7 @@ export interface Column<T> {
 }
 
 export interface DataTableProps<T extends Record<string, unknown>> {
-  columns: Column<T>[];
+  columns: Column[];
   data: T[];
   pageSize?: number;
   className?: string;
