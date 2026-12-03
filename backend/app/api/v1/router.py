@@ -15,6 +15,17 @@ Combines all Phase 2 platform domains under a single versioned ``APIRouter``:
 - **IPAM & Credentials** (``app.api.v1.ipam``): IPv4/IPv6 subnets, CIDR/VLSM
   calculator, IP allocations, IEEE 802.1Q VLANs, Fernet credential vault, and
   MAC/OUI + port network utilities.
+- **Telemetry, Probes & Diagnostics** (``app.api.v1.telemetry``): SNMP, ICMP,
+  host OS metrics, synthetic probes, RFC 3164/5424 syslog, NetFlow/IPFIX
+  analytics & anomalies, BGP peering, MIB browser, NOC diagnostics, and
+  collector control plane.
+- **Edge Agents & Ingestion** (``app.api.v1.agents``): distributed edge
+  collector agent registration, heartbeats, and high-throughput batch ingestion.
+- **Real-Time Streaming & Snapshots** (``app.api.v1.ws``): multi-tenant
+  WebSocket event streaming and serverless HTTP polling snapshot fallback.
+- **Alerting & Incidents** (``app.api.v1.alerting``): alert rule CRUD,
+  deterministic rule evaluation, alert lifecycle, maintenance suppression,
+  incident workflows, and notification configuration.
 """
 
 from __future__ import annotations
@@ -25,7 +36,30 @@ from typing import Any
 
 from fastapi import APIRouter
 
-from app.api.v1 import auth, devices, health, ipam, sites, users
+from app.api.v1 import (
+    agents,
+    alerting,
+    changes,
+    auth,
+    automation,
+    capacity,
+    devices,
+    governance,
+    health,
+    ipam,
+    ingestion,
+    plugins,
+    reports,
+    search,
+    sites,
+    sso,
+    telemetry,
+    timeseries,
+    topology,
+    users,
+    ws,
+    workspace,
+)
 
 logger = logging.getLogger("netpulse.api.v1.router")
 
@@ -80,6 +114,121 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
             "credential vault (strictly redacted on reads), and MAC OUI / port utilities."
         ),
     },
+    {
+        "name": "Telemetry, Probes & Diagnostics",
+        "description": (
+            "Time-series SNMP, ICMP, and Host OS telemetry; synthetic HTTP/TCP/DNS/TLS "
+            "monitoring probes; RFC 3164/5424 syslog ingestion and parsing; NetFlow/IPFIX "
+            "top-talkers and anomaly detection; BGP peering summaries; SNMP MIB browser; "
+            "NOC diagnostics (ping/traceroute/TLS/DNS); and collector control plane."
+        ),
+    },
+    {
+        "name": "Edge Agents & Ingestion",
+        "description": (
+            "Distributed edge collector agent lifecycle, one-time token provisioning, "
+            "heartbeat telemetry, and high-throughput batch metric/log ingestion."
+        ),
+    },
+    {
+        "name": "Real-Time Streaming & Snapshots",
+        "description": (
+            "Per-organization, per-topic WebSocket streaming with EventBus fan-out and "
+            "a serverless-friendly HTTP polling snapshot endpoint."
+        ),
+    },
+    {
+        "name": "Alerting & Incidents",
+        "description": (
+            "Threshold, anomaly, composite, availability, syslog, BGP, and SLO-burn "
+            "alert rules; deterministic evaluation with consecutive-breach and cooldown "
+            "semantics; alert acknowledgement and resolution; maintenance-window "
+            "suppression; incident workflows; and notification configuration."
+        ),
+    },
+    {
+        "name": "Automation & Governance",
+        "description": (
+            "Versioned device configuration backups with SHA-256 drift detection and "
+            "risk-scored unified diffs; declarative CIS/NIST/PCI/custom compliance "
+            "policies with scored per-device evaluations and fleet posture; multi-step "
+            "remediation playbooks with a deterministic step executor and run history; "
+            "recurring report schedules and generated artifacts; and an extensible "
+            "plugin registry with secret redaction."
+        ),
+    },
+    {
+        "name": "Time Series & Operations",
+        "description": (
+            "Metric rollup series queries with deterministic downsampling, metric "
+            "catalog and retention governance, least-squares capacity forecasting with "
+            "R² goodness-of-fit, z-score anomaly detection, and fleet availability "
+            "status pages computed from ICMP telemetry."
+        ),
+    },
+    {
+        "name": "Ingestion Pipelines",
+        "description": (
+            "Deterministic deduplication, stage-based validation and transformation, "
+            "bounded batch planning and retry/backoff simulation."
+        ),
+    },
+    {
+        "name": "Capacity & Configuration",
+        "description": (
+            "Growth projections with R² confidence and breach estimates, what-if "
+            "scenarios, vendor-neutral config templates and drift remediation plans."
+        ),
+    },
+    {
+        "name": "Single Sign-On",
+        "description": (
+            "Provider-agnostic OIDC authorization with PKCE, state/nonce replay "
+            "protection, ID-token claim validation and role mapping."
+        ),
+    },
+    {
+        "name": "Plugin Runtime",
+        "description": (
+            "Manifest-validated plugin registry with isolated hook dispatch, "
+            "secret redaction and runtime health reporting."
+        ),
+    },
+    {
+        "name": "Governance & Access Review",
+        "description": (
+            "Policy simulation with explicit grants and denials, access-review "
+            "findings, and audit-event risk analytics."
+        ),
+    },
+    {
+        "name": "Change Management",
+        "description": (
+            "Risk-scoped change requests with approval gates, scheduling, "
+            "asset conflict detection, lifecycle transitions and stakeholder communications."
+        ),
+    },
+    {
+        "name": "Reporting & Exports",
+        "description": (
+            "Deterministic CSV/JSON/HTML/Markdown rendering of operational datasets "
+            "through built-in templates, with job history and recurring schedules."
+        ),
+    },
+    {
+        "name": "Search",
+        "description": (
+            "Cross-entity, tenant-scoped search across devices, subnets, alert "
+            "events, and incidents returning a unified result list."
+        ),
+    },
+    {
+        "name": "Workspace",
+        "description": (
+            "Operator workspace state: saved views (named, reusable queries over "
+            "an entity type) and dashboards with configurable widgets and layout."
+        ),
+    },
 ]
 
 
@@ -105,6 +254,22 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("sites", "Sites & Racks", sites.router),
     ("devices", "Devices & Groups", devices.router),
     ("ipam", "IPAM & Credentials", ipam.router),
+    ("telemetry", "Telemetry, Probes & Diagnostics", telemetry.router),
+    ("agents", "Edge Agents & Ingestion", agents.router),
+    ("ws", "Real-Time Streaming & Snapshots", ws.router),
+    ("alerting", "Alerting & Incidents", alerting.router),
+    ("topology", "Topology & Discovery", topology.router),
+    ("automation", "Automation & Governance", automation.router),
+    ("timeseries", "Time Series & Operations", timeseries.router),
+    ("ingestion", "Ingestion Pipelines", ingestion.router),
+    ("capacity", "Capacity & Configuration", capacity.router),
+    ("sso", "Single Sign-On", sso.sso_router),
+    ("plugins", "Plugin Runtime", plugins.plugin_router),
+    ("governance", "Governance & Access Review", governance.router),
+    ("changes", "Change Management", changes.router),
+    ("reports", "Reporting & Exports", reports.router),
+    ("search", "Search", search.router),
+    ("workspace", "Workspace", workspace.router),
 )
 
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -399,11 +400,12 @@ class MaintenanceWindow(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedM
             return 0.0
         return round(max(0.0, (end - start).total_seconds() / 60.0), 2)
 
-    def is_in_effect(self, *, at: datetime | None = None) -> bool:
-        """Return True when this maintenance window is active at ``at`` (default: now)."""
+    @property
+    def is_in_effect(self) -> bool:
+        """Return True when this maintenance window is active at the current UTC time."""
         if self.is_active is False:
             return False
-        ref = _ensure_utc(at) or utcnow()
+        ref = utcnow()
         start = _ensure_utc(self.starts_at)
         end = _ensure_utc(self.ends_at)
         if start is None or end is None:
@@ -450,7 +452,7 @@ class MaintenanceWindow(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedM
             "suppress_alerts": self.suppress_alerts,
             "created_by_user_id": self.created_by_user_id,
             "is_active": self.is_active,
-            "is_in_effect": self.is_in_effect(),
+            "is_in_effect": self.is_in_effect,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -734,6 +736,12 @@ class AlertEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
         nullable=True,
         index=True,
     )
+    suppressed_by_silence_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("alert_silences.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     incident_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("incidents.id", ondelete="SET NULL"),
@@ -816,6 +824,7 @@ class AlertEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
             "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
             "duration_seconds": self.duration_seconds,
             "suppressed_by_maintenance_id": self.suppressed_by_maintenance_id,
+            "suppressed_by_silence_id": self.suppressed_by_silence_id,
             "incident_id": self.incident_id,
         }
 
@@ -824,6 +833,116 @@ class AlertEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
             f"<AlertEvent id={self.id!r} severity={self.severity!r} "
             f"status={self.status!r} title={self.title!r}>"
         )
+
+
+# ---------------------------------------------------------------------------
+# Alert Silences
+# ---------------------------------------------------------------------------
+
+
+class AlertSilence(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Operator-defined suppression policy for matching alert events."""
+
+    __tablename__ = "alert_silences"
+    __table_args__ = (
+        CheckConstraint("ends_at > starts_at", name="alert_silence_ends_after_starts"),
+        Index("ix_alert_silences_org_active_window", "org_id", "is_active", "starts_at", "ends_at"),
+        Index("ix_alert_silences_org_priority", "org_id", "priority"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    match_severities_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_rule_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_labels_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    match_device_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_site_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by_user_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    @validates("match_severities_json", "match_rule_ids_json", "match_device_ids_json", "match_site_ids_json")
+    def _validate_match_lists(self, _key: str, value: Any) -> list[str]:
+        return [str(v).strip().lower() if isinstance(v, str) else str(v) for v in _coerce_json_list(value)]
+
+    @validates("match_labels_json")
+    def _validate_match_labels(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    @property
+    def is_in_effect(self) -> bool:
+        if not self.is_active:
+            return False
+        ref = utcnow()
+        start = _ensure_utc(self.starts_at)
+        end = _ensure_utc(self.ends_at)
+        if start is None or end is None:
+            return False
+        return start <= ref <= end
+
+    def matches(
+        self,
+        *,
+        severity: str | None = None,
+        rule_id: str | None = None,
+        device_id: str | None = None,
+        site_id: str | None = None,
+        labels: Mapping[str, Any] | None = None,
+        at: datetime | None = None,
+    ) -> bool:
+        ref = _ensure_utc(at) or utcnow()
+        start = _ensure_utc(self.starts_at)
+        end = _ensure_utc(self.ends_at)
+        if not self.is_active or start is None or end is None or not (start <= ref <= end):
+            return False
+        if self.match_severities_json and str(severity or "").lower() not in set(self.match_severities_json):
+            return False
+        if self.match_rule_ids_json and str(rule_id or "") not in set(self.match_rule_ids_json):
+            return False
+        if self.match_device_ids_json and str(device_id or "") not in set(self.match_device_ids_json):
+            return False
+        if self.match_site_ids_json and str(site_id or "") not in set(self.match_site_ids_json):
+            return False
+        incoming = {str(k): str(v) for k, v in dict(labels or {}).items()}
+        for k, v in (self.match_labels_json or {}).items():
+            if incoming.get(str(k)) != str(v):
+                return False
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "match_severities_json": self.match_severities_json or [],
+            "match_rule_ids_json": self.match_rule_ids_json or [],
+            "match_labels_json": self.match_labels_json or {},
+            "match_device_ids_json": self.match_device_ids_json or [],
+            "match_site_ids_json": self.match_site_ids_json or [],
+            "starts_at": self.starts_at.isoformat() if self.starts_at else None,
+            "ends_at": self.ends_at.isoformat() if self.ends_at else None,
+            "is_active": self.is_active,
+            "priority": self.priority,
+            "reason": self.reason,
+            "created_by_user_id": self.created_by_user_id,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1102,6 +1221,325 @@ class NotificationDelivery(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScop
 # ---------------------------------------------------------------------------
 
 
+class NotificationTemplate(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Reusable message template for alert and incident notifications."""
+
+    __tablename__ = "notification_templates"
+    __table_args__ = (
+        UniqueConstraint("org_id", "name", name="uq_notification_template_org_name"),
+        Index("ix_notification_templates_org_type", "org_id", "template_type"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    template_type: Mapped[str] = mapped_column(String(50), nullable=False, default="alert", index=True)
+    subject_template: Mapped[str] = mapped_column(String(255), nullable=False, default="NetPulse notification")
+    body_template: Mapped[str] = mapped_column(Text, nullable=False, default="{{message}}")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+
+    @validates("metadata_json")
+    def _validate_metadata(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    def render(self, context: Mapping[str, Any] | None = None) -> dict[str, str]:
+        ctx = dict(context or {})
+        def _r(text: str) -> str:
+            out = str(text or "")
+            for k, v in ctx.items():
+                out = out.replace("{{" + str(k) + "}}", str(v))
+            return out
+        return {"subject": _r(self.subject_template), "body": _r(self.body_template)}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "template_type": self.template_type,
+            "subject_template": self.subject_template,
+            "body_template": self.body_template,
+            "metadata_json": self.metadata_json or {},
+            "enabled": self.enabled,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class NotificationDeliveryDeadLetter(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
+    """Dead-letter record for notification deliveries that exhausted retries."""
+
+    __tablename__ = "notification_delivery_dead_letters"
+    __table_args__ = (
+        Index("ix_notification_dead_letters_org_created", "org_id", "created_at"),
+        Index("ix_notification_dead_letters_channel", "channel_id", "created_at"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    delivery_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notification_deliveries.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    channel_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notification_channels.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    alert_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    incident_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    replayed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @validates("payload_json")
+    def _validate_payload(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    def mark_replayed(self) -> None:
+        self.replayed_at = utcnow()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "delivery_id": self.delivery_id,
+            "channel_id": self.channel_id,
+            "alert_event_id": self.alert_event_id,
+            "incident_id": self.incident_id,
+            "reason": self.reason,
+            "error_message": self.error_message,
+            "payload_json": self.payload_json or {},
+            "replayed_at": self.replayed_at.isoformat() if self.replayed_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class NotificationRoutingRule(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Routes alert notifications to channels/templates based on severity and tags."""
+
+    __tablename__ = "notification_routing_rules"
+    __table_args__ = (
+        UniqueConstraint("org_id", "name", name="uq_notification_routing_rule_org_name"),
+        Index("ix_notification_routing_rules_org_enabled", "org_id", "enabled", "priority"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100, index=True)
+    severities_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    tag_match_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    channel_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    template_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("notification_templates.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    stop_processing: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    @validates("severities_json")
+    def _validate_severities(self, _key: str, value: Any) -> list[str]:
+        return [str(v).strip().lower() for v in _coerce_json_list(value)]
+
+    @validates("tag_match_json")
+    def _validate_tag_match(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    @validates("channel_ids_json")
+    def _validate_channel_ids(self, _key: str, value: Any) -> list[str]:
+        return [str(v) for v in _coerce_json_list(value)]
+
+    def matches(self, *, severity: str | None = None, labels: Mapping[str, Any] | None = None) -> bool:
+        if not self.enabled:
+            return False
+        sev = (severity or "").strip().lower()
+        allowed = {str(s).lower() for s in (self.severities_json or [])}
+        if allowed and sev not in allowed:
+            return False
+        required = self.tag_match_json or {}
+        lbl = dict(labels or {})
+        for k, v in required.items():
+            if str(lbl.get(k)) != str(v):
+                return False
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "enabled": self.enabled,
+            "priority": self.priority,
+            "severities_json": self.severities_json or [],
+            "tag_match_json": self.tag_match_json or {},
+            "channel_ids_json": self.channel_ids_json or [],
+            "template_id": self.template_id,
+            "stop_processing": self.stop_processing,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class EscalationExecution(Base, UUIDPrimaryKeyMixin, TimestampMixin, TenantScopedMixin):
+    """Tracks execution of an escalation policy for an alert/incident."""
+
+    __tablename__ = "escalation_executions"
+    __table_args__ = (
+        Index("ix_escalation_executions_org_status", "org_id", "status", "created_at"),
+        Index("ix_escalation_executions_alert", "org_id", "alert_event_id"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    policy_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("escalation_policies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    alert_event_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("alert_events.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    incident_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    current_step: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_steps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cycle: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    last_executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    execution_log_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @validates("execution_log_json")
+    def _validate_log(self, _key: str, value: Any) -> list[dict[str, Any]]:
+        items = _coerce_json_list(value)
+        return [dict(i) if isinstance(i, dict) else {"value": i} for i in items]
+
+    def append_log(self, entry: Mapping[str, Any]) -> None:
+        log = list(self.execution_log_json or [])
+        log.append(dict(entry))
+        self.execution_log_json = log
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "policy_id": self.policy_id,
+            "alert_event_id": self.alert_event_id,
+            "incident_id": self.incident_id,
+            "status": self.status,
+            "current_step": self.current_step,
+            "total_steps": self.total_steps,
+            "cycle": self.cycle,
+            "last_executed_at": self.last_executed_at.isoformat() if self.last_executed_at else None,
+            "next_due_at": self.next_due_at.isoformat() if self.next_due_at else None,
+            "execution_log_json": self.execution_log_json or [],
+            "error_message": self.error_message,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class AlertCorrelationRule(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
+    """Auto-correlates firing alerts into incidents and triggers escalation."""
+
+    __tablename__ = "alert_correlation_rules"
+    __table_args__ = (
+        UniqueConstraint("org_id", "name", name="uq_alert_correlation_rule_org_name"),
+        Index("ix_alert_correlation_rules_org_enabled", "org_id", "enabled", "priority"),
+    )
+
+    org_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100, index=True)
+    match_severities_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_rule_ids_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    match_labels_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    incident_title_template: Mapped[str] = mapped_column(String(255), nullable=False, default="Incident: {{title}}")
+    incident_severity: Mapped[str] = mapped_column(String(32), nullable=False, default="major")
+    incident_priority: Mapped[str] = mapped_column(String(8), nullable=False, default="P2")
+    escalation_policy_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("escalation_policies.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    auto_assign_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    stop_processing: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    @validates("match_severities_json")
+    def _validate_match_severities(self, _key: str, value: Any) -> list[str]:
+        return [str(v).strip().lower() for v in _coerce_json_list(value)]
+
+    @validates("match_rule_ids_json")
+    def _validate_match_rule_ids(self, _key: str, value: Any) -> list[str]:
+        return [str(v) for v in _coerce_json_list(value)]
+
+    @validates("match_labels_json")
+    def _validate_match_labels(self, _key: str, value: Any) -> dict[str, Any]:
+        return _coerce_json_dict(value)
+
+    def matches(
+        self,
+        *,
+        severity: str | None = None,
+        rule_id: str | None = None,
+        labels: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if not self.enabled:
+            return False
+        sev = (severity or "").strip().lower()
+        allowed_sev = {str(s).lower() for s in (self.match_severities_json or [])}
+        if allowed_sev and sev not in allowed_sev:
+            return False
+        allowed_rules = {str(r) for r in (self.match_rule_ids_json or [])}
+        if allowed_rules and str(rule_id or "") not in allowed_rules:
+            return False
+        required = self.match_labels_json or {}
+        lbl = dict(labels or {})
+        for k, v in required.items():
+            if str(lbl.get(k)) != str(v):
+                return False
+        return True
+
+    def render_title(self, context: Mapping[str, Any] | None = None) -> str:
+        ctx = dict(context or {})
+        out = str(self.incident_title_template or "Incident: {{title}}")
+        for k, v in ctx.items():
+            out = out.replace("{{" + str(k) + "}}", str(v))
+        return out[:255]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "org_id": self.org_id,
+            "name": self.name,
+            "description": self.description,
+            "enabled": self.enabled,
+            "priority": self.priority,
+            "match_severities_json": self.match_severities_json or [],
+            "match_rule_ids_json": self.match_rule_ids_json or [],
+            "match_labels_json": self.match_labels_json or {},
+            "incident_title_template": self.incident_title_template,
+            "incident_severity": self.incident_severity,
+            "incident_priority": self.incident_priority,
+            "escalation_policy_id": self.escalation_policy_id,
+            "auto_assign_user_id": self.auto_assign_user_id,
+            "stop_processing": self.stop_processing,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
 class SloDefinition(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, TenantScopedMixin):
     """Service Level Objective definition with live SLI, error budget, and burn rate."""
 
@@ -1219,6 +1657,11 @@ __all__ = [
     "OnCallSchedule",
     "NotificationChannel",
     "NotificationDelivery",
+    "NotificationTemplate",
+    "NotificationDeliveryDeadLetter",
+    "NotificationRoutingRule",
+    "EscalationExecution",
+    "AlertCorrelationRule",
     "SloDefinition",
     "VALID_RULE_TYPES",
     "VALID_OPERATORS",
