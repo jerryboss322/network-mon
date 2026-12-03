@@ -42,6 +42,7 @@ from app.api.v1 import (
     changes,
     auth,
     automation,
+    capacity,
     devices,
     governance,
     health,
@@ -165,6 +166,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "Capacity & Configuration",
+        "description": (
+            "Growth projections with R² confidence and breach estimates, what-if "
+            "scenarios, vendor-neutral config templates and drift remediation plans."
+        ),
+    },
+    {
         "name": "Single Sign-On",
         "description": (
             "Provider-agnostic OIDC authorization with PKCE, state/nonce replay "
@@ -245,6 +253,7 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("topology", "Topology & Discovery", topology.router),
     ("automation", "Automation & Governance", automation.router),
     ("timeseries", "Time Series & Operations", timeseries.router),
+    ("capacity", "Capacity & Configuration", capacity.router),
     ("sso", "Single Sign-On", sso.sso_router),
     ("plugins", "Plugin Runtime", plugins.plugin_router),
     ("governance", "Governance & Access Review", governance.router),
