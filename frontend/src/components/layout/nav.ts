@@ -33,6 +33,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/reports/builder", label: "Report builder", icon: FileBarChart2, section: "Manage" },
   { to: "/inventory", label: "Inventory", icon: Network, section: "Manage" },
   { to: "/ipam", label: "IPAM", icon: Cable, section: "Manage" },
+  { to: "/governance", label: "Governance", icon: ShieldCheck, section: "Manage" },
   { to: "/administration", label: "Administration", icon: ShieldCheck, section: "Manage" },
   { to: "/settings", label: "Settings", icon: Settings, section: "Manage" },
 ];
