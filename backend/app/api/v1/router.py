@@ -49,6 +49,7 @@ from app.api.v1 import (
     ipam,
     ingestion,
     plugins,
+    realtime_ops,
     reports,
     search,
     sites,
@@ -167,6 +168,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "Realtime Operations",
+        "description": (
+            "Presence heartbeats with TTL expiry, replayable topic streams and "
+            "bounded queue backpressure simulation."
+        ),
+    },
+    {
         "name": "Ingestion Pipelines",
         "description": (
             "Deterministic deduplication, stage-based validation and transformation, "
@@ -261,6 +269,7 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("topology", "Topology & Discovery", topology.router),
     ("automation", "Automation & Governance", automation.router),
     ("timeseries", "Time Series & Operations", timeseries.router),
+    ("realtime-ops", "Realtime Operations", realtime_ops.router),
     ("ingestion", "Ingestion Pipelines", ingestion.router),
     ("capacity", "Capacity & Configuration", capacity.router),
     ("sso", "Single Sign-On", sso.sso_router),
