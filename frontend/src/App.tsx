@@ -11,6 +11,7 @@ import AlertSilences from "@/pages/AlertSilences";
 import Automation from "@/pages/Automation";
 import Changes from "@/pages/Changes";
 import Governance from "@/pages/Governance";
+import Platform from "@/pages/Platform";
 import Reports from "@/pages/Reports";
 import ReportBuilder from "@/pages/ReportBuilder";
 import Inventory from "@/pages/Inventory";
@@ -43,6 +44,7 @@ export default function App() {
         <Route path="/automation" element={<Automation />} />
         <Route path="/changes" element={<Changes />} />
         <Route path="/governance" element={<Governance />} />
+        <Route path="/platform" element={<Platform />} />
         <Route path="/reports" element={<Reports />} />
         <Route path="/reports/builder" element={<ReportBuilder />} />
         <Route path="/inventory" element={<Inventory />} />
