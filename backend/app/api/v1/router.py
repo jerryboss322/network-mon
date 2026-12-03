@@ -47,6 +47,7 @@ from app.api.v1 import (
     governance,
     health,
     ipam,
+    ingestion,
     plugins,
     reports,
     search,
@@ -166,6 +167,13 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "Ingestion Pipelines",
+        "description": (
+            "Deterministic deduplication, stage-based validation and transformation, "
+            "bounded batch planning and retry/backoff simulation."
+        ),
+    },
+    {
         "name": "Capacity & Configuration",
         "description": (
             "Growth projections with R² confidence and breach estimates, what-if "
@@ -253,6 +261,7 @@ _SUB_ROUTERS: tuple[tuple[str, str, APIRouter], ...] = (
     ("topology", "Topology & Discovery", topology.router),
     ("automation", "Automation & Governance", automation.router),
     ("timeseries", "Time Series & Operations", timeseries.router),
+    ("ingestion", "Ingestion Pipelines", ingestion.router),
     ("capacity", "Capacity & Configuration", capacity.router),
     ("sso", "Single Sign-On", sso.sso_router),
     ("plugins", "Plugin Runtime", plugins.plugin_router),
