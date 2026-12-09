@@ -202,3 +202,28 @@ def test_discovery_requires_seed_targets(api_client: TestClient) -> None:
         json={"name": "no-seed"},
     )
     assert resp.status_code == 422
+
+
+def test_path_analysis_nonexistent_nodes(api_client: TestClient) -> None:
+    headers = _auth_headers(api_client)
+    resp = api_client.post(
+        "/api/v1/topology/paths",
+        headers=headers,
+        json={
+            "source_node_id": "does-not-exist-a",
+            "target_node_id": "does-not-exist-b",
+            "weight_metric": "latency_ms",
+            "max_paths": 2,
+        },
+    )
+    assert resp.status_code == 404, resp.text
+
+
+def test_blast_radius_nonexistent_root(api_client: TestClient) -> None:
+    headers = _auth_headers(api_client)
+    resp = api_client.post(
+        "/api/v1/topology/blast-radius",
+        headers=headers,
+        json={"root_node_ids": ["does-not-exist"]},
+    )
+    assert resp.status_code == 404, resp.text

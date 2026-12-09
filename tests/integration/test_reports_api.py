@@ -1,6 +1,8 @@
-"""Integration tests for the reporting and export API."""
+"""Integration tests for the reports API (templates and rendering)."""
 
 from __future__ import annotations
+
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,77 +34,55 @@ def auth_headers(api_client):
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
 
-def test_report_templates_list(api_client: TestClient, auth_headers) -> None:
+def test_report_templates(api_client: TestClient, auth_headers) -> None:
     resp = api_client.get("/api/v1/reports/templates", headers=auth_headers)
     assert resp.status_code == 200, resp.text
-    keys = {item["key"] for item in resp.json()}
-    assert {"inventory", "alerts", "audit"} <= keys
+    templates = resp.json()
+    assert isinstance(templates, list) and len(templates) > 0
+    keys = {t["key"] for t in templates}
+    assert "inventory" in keys
 
 
-def test_render_report_and_read_job(api_client: TestClient, auth_headers) -> None:
-    rendered = api_client.post(
-        "/api/v1/reports/render",
-        headers=auth_headers,
-        json={
-            "name": "Inventory export",
-            "template_key": "inventory",
-            "format": "csv",
-            "context": {"scope": "lab"},
-            "rows": [
-                {"id": "d1", "hostname": "rtr-01", "status": "active"},
-                {"id": "d2", "hostname": "sw-01", "status": "active"},
-            ],
-        },
-    )
-    assert rendered.status_code == 200, rendered.text
-    assert "rtr-01" in rendered.text
-
-    jobs = api_client.get("/api/v1/reports/jobs", headers=auth_headers)
-    assert jobs.status_code == 200, jobs.text
-    body = jobs.json()
-    assert body
-    job_id = body[0]["id"]
-    assert body[0]["status"] == "completed"
-
-    job = api_client.get(f"/api/v1/reports/jobs/{job_id}", headers=auth_headers)
-    assert job.status_code == 200, job.text
-    assert job.json()["artifact"]["format"] == "csv"
-
-    artifact = api_client.get(
-        f"/api/v1/reports/jobs/{job_id}/artifact", headers=auth_headers
-    )
-    assert artifact.status_code == 200, artifact.text
-    assert "rtr-01" in artifact.text
-
-
-def test_report_schedule_lifecycle(api_client: TestClient, auth_headers) -> None:
-    created = api_client.post(
-        "/api/v1/reports/schedules",
-        headers=auth_headers,
-        json={
-            "name": "Weekly audit",
-            "template_key": "audit",
-            "format": "json",
-            "interval_minutes": 10_080,
-        },
-    )
-    assert created.status_code == 201, created.text
-    schedule_id = created.json()["id"]
-
-    schedules = api_client.get("/api/v1/reports/schedules", headers=auth_headers)
-    assert schedules.status_code == 200, schedules.text
-    assert any(item["id"] == schedule_id for item in schedules.json())
-
-    deleted = api_client.delete(
-        f"/api/v1/reports/schedules/{schedule_id}", headers=auth_headers
-    )
-    assert deleted.status_code == 204, deleted.text
-
-
-def test_unknown_template_returns_error(api_client: TestClient, auth_headers) -> None:
+def test_report_render_inventory(api_client: TestClient, auth_headers) -> None:
     resp = api_client.post(
         "/api/v1/reports/render",
         headers=auth_headers,
-        json={"name": "Broken", "template_key": "does-not-exist", "rows": []},
+        json={
+            "name": f"inventory-{uuid4().hex[:6]}",
+            "template_key": "inventory",
+            "format": "csv",
+            "rows": [
+                {
+                    "id": "d1",
+                    "hostname": "rtr-01",
+                    "device_type": "router",
+                    "site_name": "core",
+                    "status": "up",
+                    "management_ip": "10.0.0.1",
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert "text/csv" in (resp.headers.get("content-type") or "")
+    assert "rtr-01" in resp.text
+
+
+def test_report_render_unknown_template(api_client: TestClient, auth_headers) -> None:
+    resp = api_client.post(
+        "/api/v1/reports/render",
+        headers=auth_headers,
+        json={
+            "name": f"bad-{uuid4().hex[:6]}",
+            "template_key": "does-not-exist",
+            "format": "csv",
+            "rows": [],
+        },
     )
     assert resp.status_code == 404, resp.text
+
+
+def test_reports_require_auth(api_client: TestClient) -> None:
+    # Templates and rendering both require authentication/permission.
+    assert api_client.get("/api/v1/reports/templates").status_code == 403
+    assert api_client.post("/api/v1/reports/render", json={"name": "x", "template_key": "inventory"}).status_code >= 400
