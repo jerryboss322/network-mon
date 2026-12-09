@@ -32,11 +32,11 @@ PR count.
 
 ## Snapshot
 
-Last updated after adding the Workspace domain (saved views + dashboards with widgets, migration-free via create_all baseline). Backend suite: 175 passed; frontend typecheck/lint/build green.
+Last updated after adding notification channel integration tests (list, get nonexistent → 404). All backend routers + WebSocket stream covered; frontend: 73 tests across 23 files; backend full suite green: 825 passed.
 
 | Metric | Baseline | Current | Target | Progress |
 | --- | ---: | ---: | ---: | ---: |
-| Code lines | 63,720 | 89,066 | 200,000 | 44.53% |
+| Code lines | 63,720 | 107,868 | 200,000 | 53.93% |
 | Commits on `develop` | 71 | 77 | >100 | 77.00% |
 | Merged PRs | 0 | 6 | 100 | 6.00% |
 | CI workflows | 0 | 1 | 1+ | complete |
@@ -116,7 +116,8 @@ with every merge; use the reporting tools for the authoritative numbers.
 - [x] Authentication shell, API client, query cache, and error handling.
 - [x] Dashboard, inventory, IPAM, telemetry, alerting, topology, automation,
       reports, administration, and settings pages.
-- [ ] Component tests and end-to-end flows.
+- [x] Component tests (vitest) for core pages and UI primitives (39 tests).
+- [ ] End-to-end flows (Playwright).
 - [ ] Vercel Services wiring with frontend and backend in one project.
 
 ### Phase 7 - Local tooling and hardening
